@@ -47,7 +47,16 @@ struct fade {
     struct node *node;
     struct event_hook *hook;
 };
-struct peer { struct engine *engine; int fd, sync_seq; bool waiting; uint64_t opened; struct spa_source *io; };
+struct peer { struct engine *engine; int fd, sync_seq; pid_t pid; bool waiting; uint64_t opened; struct spa_source *io; };
+enum learn_state { LEARN_IDLE, LEARN_WAITING, LEARN_CAPTURED, LEARN_EXPIRED, LEARN_CANCELLED, LEARN_DISCONNECTED };
+struct midi_learning {
+    enum learn_state state;
+    pid_t owner;
+    char token[128],device[512];
+    uint64_t deadline;
+    unsigned kind,channel,number;
+    bool release;
+};
 struct batch {
     bool used,waiting_fade,pending_write,write_acked;
     int write_seq;
@@ -62,6 +71,7 @@ struct engine {
     struct peer peers[PEERS];
     struct auto_config *config;
     struct external_control *external;
+    struct midi_learning learning;
     struct batch batches[16];
     struct scene_job *scene_job;
     char config_error[256];
@@ -80,6 +90,34 @@ static int path_for(char *path, size_t size, const char *suffix) {
     if (!scope) return -ENOENT;
     int n = snprintf(path, size, "%s/pipemixer-automation-%s%s", getenv("XDG_RUNTIME_DIR") ?: "/tmp", scope, suffix);
     free(scope); return n < 0 || n >= (int)size ? -ENAMETOOLONG : 0;
+}
+static bool learning_active(const struct engine *e) {
+    return e->learning.state==LEARN_WAITING||e->learning.state==LEARN_CAPTURED;
+}
+static void learning_tick(struct engine *e,uint64_t now) {
+    if(!learning_active(e)) return;
+    if(now>=e->learning.deadline) e->learning.state=LEARN_EXPIRED;
+    else if(kill(e->learning.owner,0)<0&&errno==ESRCH) e->learning.state=LEARN_CANCELLED;
+    else if(!external_control_midi_ready(e->external,e->learning.device)) e->learning.state=LEARN_DISCONNECTED;
+}
+static int learning_request(struct engine *e,const struct automation_request *r,pid_t pid,struct automation_reply *reply) {
+    uint64_t now=diagnostics_now_ns(); learning_tick(e,now);
+    if(r->operation==AUTOMATION_MIDI_LEARN_START) {
+        if(!*r->parameter||r->duration_ms<1000||r->duration_ms>30000) return -EINVAL;
+        if(learning_active(e)) return -EBUSY;
+        if(!external_control_midi_ready(e->external,r->target)) return -ENODEV;
+        e->learning=(struct midi_learning){.state=LEARN_WAITING,.owner=pid,.deadline=now+(uint64_t)r->duration_ms*1000000};
+        snprintf(e->learning.token,sizeof(e->learning.token),"%s",r->parameter);
+        snprintf(e->learning.device,sizeof(e->learning.device),"%s",r->target);
+    } else {
+        if(e->learning.owner!=pid||!streq(e->learning.token,r->parameter)) return -EPERM;
+        if(r->operation==AUTOMATION_MIDI_LEARN_CANCEL) e->learning.state=LEARN_CANCELLED;
+    }
+    static const char *const states[]={"idle","waiting","captured","expired","cancelled","disconnected"};
+    snprintf(reply->text,sizeof(reply->text),"{\"state\":\"%s\",\"type\":\"%s\",\"channel\":%u,\"number\":%u,\"edge\":\"%s\",\"remaining_ms\":%llu}",
+        states[e->learning.state],e->learning.kind==0?"cc":e->learning.kind==1?"note":"program",e->learning.channel,e->learning.number,
+        e->learning.release?"release":"press",(unsigned long long)(e->learning.deadline>now?(e->learning.deadline-now)/1000000:0));
+    return 0;
 }
 int automation_request(const struct automation_request *request, struct automation_reply *reply, unsigned timeout) {
     memset(reply, 0, sizeof(*reply));
@@ -334,7 +372,9 @@ static void batch_tick(struct engine *e,struct batch *b,uint64_t now) {
         if(!f||!streq(f->owner,b->owner)||!streq(f->reason,"completed")){finish_batch(e,b,-ECANCELED,f?f->reason:"fade disappeared");return;}b->waiting_fade=false;b->index++;b->action_started=0;}
     for(unsigned n=0;n<AUTOMATION_ACTION_LIMIT&&b->index<b->count;n++){
         if(!b->action_started)b->action_started=now;
-        if(now-b->action_started>((uint64_t)b->actions[b->index].duration+30000)*1000000){scene_job_free(e->scene_job,true);e->scene_job=NULL;finish_batch(e,b,-ETIMEDOUT,"automation action timed out");return;}
+        if(now-b->action_started>((uint64_t)b->actions[b->index].duration+30000)*1000000){
+            if(e->scene_job){if(!scene_job_restoring(e->scene_job))scene_job_error(e->scene_job,-ETIMEDOUT,"automation scene action timed out");}
+            else {finish_batch(e,b,-ETIMEDOUT,"automation action timed out");return;}}
         char error[256]={0};int result=execute_action(e,b,&b->actions[b->index],error,sizeof(error));if(result==-EAGAIN)return;if(result<0){finish_batch(e,b,result,error);return;}b->index++;b->action_started=0;b->pending_write=b->write_acked=false;}
     if(b->index==b->count)finish_batch(e,b,0,NULL);
 }
@@ -354,6 +394,7 @@ static void reload_config(struct engine *e,uint64_t now) {
     e->config_seen=exists;if(exists)e->config_stat=st;
     if(result<0){snprintf(e->config_error,sizeof(e->config_error),"%s",error);return;}
     if(e->scene_job){automation_config_free(config);e->config_seen=!exists;return;}
+    if(learning_active(e)) e->learning.state=LEARN_CANCELLED;
     for(unsigned i=0;i<16;i++)e->batches[i].used=false;
     e->queued=0;
     for(unsigned i=0;i<AUTOMATION_JOB_LIMIT;i++)if(e->jobs[i].active&&*e->jobs[i].owner)end_fade(&e->jobs[i],"automation configuration reloaded");
@@ -370,6 +411,16 @@ static int fire_rule(struct engine *e,struct auto_rule *r,double input,bool gate
 }
 static int external_event(void *data,const struct control_event *event,char *error,size_t size) {
     struct engine *e=data;
+    if(event->kind==CONTROL_MIDI) {
+        learning_tick(e,diagnostics_now_ns());
+        if(learning_active(e)) {
+            if(e->learning.state==LEARN_WAITING) {
+                e->learning.state=LEARN_CAPTURED; e->learning.kind=event->midi_kind;
+                e->learning.channel=event->channel; e->learning.number=event->number; e->learning.release=event->release;
+            }
+            return 0;
+        }
+    }
     if(event->kind==CONTROL_OSC||event->kind==CONTROL_MIDI){bool matched=false;int result=-ENOENT;
         if(e->config)for(unsigned i=0;i<e->config->count;i++){struct auto_rule *r=&e->config->rules[i];bool match=event->kind==CONTROL_OSC?r->trigger==TRIGGER_OSC&&streq(r->osc_address,event->address)
                 :r->trigger==TRIGGER_MIDI&&r->midi_kind==event->midi_kind&&r->midi_channel==event->channel&&r->midi_number==event->number&&(event->midi_kind!=1||r->midi_edge==2||r->midi_edge==(unsigned)event->release);
@@ -428,10 +479,11 @@ static void peer_request(void *data,int fd,uint32_t mask) {
     if(p->waiting){if(mask&(SPA_IO_HUP|SPA_IO_ERR))close_peer(p);return;}
     ssize_t got=recv(fd,&r,sizeof(r),MSG_TRUNC);if(got<0&&(errno==EAGAIN||errno==EINTR))return;
     struct automation_reply *reply=calloc(1,sizeof(*reply));if(!reply){close_peer(p);return;}
-    if(got!=sizeof(r)||r.magic!=MAGIC||r.operation>AUTOMATION_TAKEOVER||!memchr(r.target,0,sizeof(r.target))||!memchr(r.parameter,0,sizeof(r.parameter)))reply->result=-EINVAL;
+    if(got!=sizeof(r)||r.magic!=MAGIC||r.operation>AUTOMATION_MIDI_LEARN_CANCEL||!memchr(r.target,0,sizeof(r.target))||!memchr(r.parameter,0,sizeof(r.parameter)))reply->result=-EINVAL;
     else if(r.operation==AUTOMATION_STATUS){char *text=status_text(e);if(text){if(strlen(text)>=sizeof(reply->text))reply->result=-E2BIG;else snprintf(reply->text,sizeof(reply->text),"%s",text);free(text);}else reply->result=-ENOMEM;}
     else if(r.operation==AUTOMATION_STOP)e->stopping=true;
     else if(!e->ready)reply->result=-EAGAIN;
+    else if(r.operation>=AUTOMATION_MIDI_LEARN_START) reply->result=learning_request(e,&r,p->pid,reply);
     else if(r.operation==AUTOMATION_TAKEOVER){
         uint32_t id;bool cancelled=false;reply->result=graph_resolve_node(r.target,&id);
         if(!reply->result)for(unsigned i=0;i<AUTOMATION_JOB_LIMIT;i++){
@@ -460,7 +512,7 @@ static void accept_peer(void *data,int fd,uint32_t mask) {
         int buffer=262144;setsockopt(client,SOL_SOCKET,SO_SNDBUF,&buffer,sizeof(buffer));
         struct ucred cred; socklen_t size=sizeof(cred);if(getsockopt(client,SOL_SOCKET,SO_PEERCRED,&cred,&size)<0||cred.uid!=getuid()){close(client);continue;}
         struct peer *slot=NULL;for(unsigned i=0;i<PEERS;i++)if(e->peers[i].fd<0){slot=&e->peers[i];break;}if(!slot){close(client);continue;}
-        slot->engine=e;slot->fd=client;slot->opened=diagnostics_now_ns();slot->io=pw_loop_add_io(event_loop,client,SPA_IO_IN|SPA_IO_HUP|SPA_IO_ERR,false,peer_request,slot);if(!slot->io)close_peer(slot);
+        slot->engine=e;slot->fd=client;slot->pid=cred.pid;slot->opened=diagnostics_now_ns();slot->io=pw_loop_add_io(event_loop,client,SPA_IO_IN|SPA_IO_HUP|SPA_IO_ERR,false,peer_request,slot);if(!slot->io)close_peer(slot);
     }
 }
 static void synced(int seq,void *data) {
@@ -476,10 +528,20 @@ static void failed(int code,const char *message,void *data) {struct engine *e=da
 static void stop_signal(void *data,int signal) {((struct engine*)data)->stopping=true;}
 static void tick(void *data,uint64_t count) {
     struct engine *e=data;uint64_t now=diagnostics_now_ns();
+    if(e->stopping){
+        if(e->scene_job){
+            if(!scene_job_restoring(e->scene_job))scene_job_error(e->scene_job,-ECANCELED,"automation stopped during scene loading");
+            char error[256]={0};int result=scene_step(e->scene_job,error,sizeof(error));
+            if(result==-EAGAIN)return;
+            if(result<0)fprintf(stderr,"pipemixer automation: %s\n",error);
+            scene_job_free(e->scene_job,result<0);e->scene_job=NULL;
+        }
+        pw_main_loop_quit(main_loop);return;
+    }
     if(!e->ready&&e->rounds>=3&&graph_ready()){e->ready=true;if(e->ready_fd>=0){unsigned char ok=1;ssize_t n=write(e->ready_fd,&ok,1);(void)n;close(e->ready_fd);e->ready_fd=-1;}}
     if(!e->ready&&now-e->started>10000000000ull){fprintf(stderr,"pipemixer automation: initialization timed out\n");e->status=1;e->stopping=true;}
     for(unsigned i=0;i<PEERS;i++)if(e->peers[i].fd>=0&&now-e->peers[i].opened>500000000ull)close_peer(&e->peers[i]);
-    if(e->ready){reload_config(e,now);external_control_tick(e->external,now);rules_tick(e,now);fade_tick(e,now);batches_tick(e,now);}
+    if(e->ready){reload_config(e,now);external_control_tick(e->external,now);learning_tick(e,now);rules_tick(e,now);fade_tick(e,now);batches_tick(e,now);}
     if(e->stopping)pw_main_loop_quit(main_loop);
 }
 int automation_run(int ready_fd) {

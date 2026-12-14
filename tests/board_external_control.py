@@ -4,6 +4,7 @@ import board_graph as graph
 
 graph.ENV['XDG_CONFIG_HOME']='/tmp/board/external-control-config'
 NAME='test_external';TARGET='pipemixer.bus.'+NAME+'.output';DEVICE='/tmp/board/test-midi-device'
+HOST=os.environ.get('PIPEMIXER_TEST_OSC_HOST','127.0.0.1')
 FX=NAME+'_fx';SCENE='test_external_scene'
 
 def command(*args,check=True):
@@ -23,7 +24,7 @@ def message(address,tags,*args):
 
 def bundle(*packets):return string('#bundle')+struct.pack('>Q',1)+b''.join(struct.pack('>I',len(p))+p for p in packets)
 def send(sock,port,packet):
-    sock.sendto(packet,('127.0.0.1',port));data=sock.recv(2048)
+    sock.sendto(packet,(HOST,port));data=sock.recv(2048)
     assert data.startswith(string('/pipemixer/reply')+string(',sis')),data
     at=len(string('/pipemixer/reply'))+len(string(',sis'));nul=data.index(0,at);at+=(nul-at+4)&~3
     code=struct.unpack_from('>i',data,at)[0];return code,data
@@ -33,8 +34,8 @@ def main():
     try:
         command('create-bus',NAME);command('set-volume',TARGET,'100');command('set-mute',TARGET,'off')
         master,slave=pty.openpty();tty.setraw(slave);os.symlink(os.ttyname(slave),DEVICE)
-        sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);sock.bind(('127.0.0.1',0));sock.settimeout(3)
-        spare=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);spare.bind(('127.0.0.1',0));port=spare.getsockname()[1];spare.close()
+        sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);sock.bind((HOST,0));sock.settimeout(3)
+        spare=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);spare.bind((HOST,0));port=spare.getsockname()[1];spare.close()
         rules=[
             {'name':'cc','trigger':{'midi':{'type':'cc','channel':1,'number':7}},'actions':[{'type':'fade-volume','target':TARGET,'value':'input','min':0,'max':100,'duration_ms':80}]},
             {'name':'press','trigger':{'midi':{'type':'note','channel':2,'number':60,'edge':'press'}},'actions':[{'type':'mute','target':TARGET,'value':True}]},
@@ -45,7 +46,7 @@ def main():
             {'name':'mapped','trigger':{'osc':'/controller/gain'},'when':{'type':'mute','target':TARGET,'value':False},'hold_ms':80,'actions':[{'type':'fade-volume','target':TARGET,'value':'input','min':10,'max':90,'duration_ms':100}]},
             {'name':'periodic','trigger':{'interval_ms':250},'enabled':False,'actions':[{'type':'volume','target':TARGET,'value':45}]}
         ]
-        doc={'format':'pipemixer.automation','version':1,'osc':{'bind':'127.0.0.1','port':port,'direct':True},'midi':{'device':DEVICE},'rules':rules}
+        doc={'format':'pipemixer.automation','version':1,'osc':{'bind':HOST,'port':port,'direct':True},'midi':{'device':DEVICE},'rules':rules}
         path='/tmp/board/external-import.json';json.dump(doc,open(path,'w'));command('import-automation',path);command('start-automation')
         graph.wait_for(lambda:state().get('external',{}).get('midi_connected') and state()['external']['osc_listening'])
         assert send(sock,port,message('/pipemixer/volume','sfi',TARGET,35.,140))[0]==0

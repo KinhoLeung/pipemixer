@@ -39,7 +39,11 @@ def main():
         graph.wait_for(lambda:done())
         assert done()['reason']=='completed',done()
         assert capture(TARGET)[0]<.0001
-        levels=[s['channels'][0]['percent'] for s in samples];assert all(a>b for a,b in zip(levels,levels[1:])),levels
+        levels=[s['channels'][0]['percent'] for s in samples]
+        # Fresh CLI snapshots may finish after the fade reaches its endpoint.
+        # Silence can repeat; still require a real intermediate level and fall.
+        assert all(a>=b for a,b in zip(levels,levels[1:])),levels
+        assert any(0<v<100 for v in levels) and any(a>b for a,b in zip(levels,levels[1:])),levels
         print('PASS detached fade to silence and real PCM silence; samples',samples,flush=True)
         command('fade-volume',TARGET,'100','350','smooth');graph.wait_for(lambda:done())
         assert done()['reason']=='completed' and abs(capture(TARGET)[0]-baseline)<.002

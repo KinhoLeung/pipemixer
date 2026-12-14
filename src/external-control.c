@@ -113,6 +113,7 @@ void external_control_tick(struct external_control *c,uint64_t now){if(!c)return
     }
 }
 void external_control_destroy(struct external_control *c){if(!c)return;close_osc(c);close_midi(c);free(c);}
+bool external_control_midi_ready(const struct external_control *c,const char *device){return c&&c->midi>=0&&streq(c->device,device);}
 void external_control_status(struct external_control *c,FILE *out){if(!c){fputs("null",out);return;}char *bind=json_quote(c->bind),*device=json_quote(c->device),*osc_error=json_quote(c->osc_error),*midi_error=json_quote(c->midi_error);
     fprintf(out,"{\"osc_bind\":%s,\"osc_port\":%u,\"osc_listening\":%s,\"osc_direct\":%s,\"midi_device\":%s,\"midi_connected\":%s,\"osc_received\":%"PRIu64",\"midi_received\":%"PRIu64",\"rejected\":%"PRIu64",\"dropped\":%"PRIu64",\"osc_error\":%s,\"midi_error\":%s}",bind,c->port,c->osc>=0?"true":"false",c->direct?"true":"false",device,c->midi>=0?"true":"false",c->osc_received,c->midi_received,c->rejected,c->dropped,osc_error,midi_error);
     free(bind);free(device);free(osc_error);free(midi_error);

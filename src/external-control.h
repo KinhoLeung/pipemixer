@@ -18,3 +18,5 @@ void external_control_configure(struct external_control *control,const struct au
 void external_control_tick(struct external_control *control,uint64_t now);
 void external_control_destroy(struct external_control *control);
 void external_control_status(struct external_control *control,FILE *out);
+/* Learning shares this reader; never open a competing RawMIDI client. */
+bool external_control_midi_ready(const struct external_control *control,const char *device);
