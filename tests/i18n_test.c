@@ -90,6 +90,16 @@ int main(void) {
     assert(cell(window, 3, 2) == L'?');
     assert(tui_write_text(window, 4, 1, invalid, 8) == 3);
     assert(cell(window, 4, 2) == L'?');
+    char abbreviated[32];
+    tui_text_short("中文长名称", 4, abbreviated, sizeof(abbreviated));
+    assert(!strcmp(abbreviated, "中…"));
+    assert(tui_text_width(abbreviated) <= 4);
+    tui_text_short(invalid, 8, abbreviated, sizeof(abbreviated));
+    assert(!strcmp(abbreviated, "x?y"));
+    tui_text_short("中文", 0, abbreviated, sizeof(abbreviated));
+    assert(!*abbreviated);
+    tui_text_short("中文", 2, abbreviated, 2);
+    assert(!*abbreviated); // A too-small byte buffer never splits a UTF-8 character.
     delwin(window);
     endwin();
     delscreen(screen);

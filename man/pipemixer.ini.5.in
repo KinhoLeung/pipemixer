@@ -149,6 +149,63 @@ Open the bus/send creation and managed audio path deletion menu.
 Open effect creation or the focused effect's parameter editor.
 .RE
 .PP
+.B show-help
+.RS 4
+Toggle contextual help in the shared right-hand sidebar. The default keys are
+F1 and ?. Help follows the current list, menu, numerical or text editor and lists
+effective bindings after overrides and unbinds. PageUp/PageDown or the mouse
+wheel over the sidebar scroll its content; main-view keys keep their normal role.
+Press its shortcut again to close it. A question mark remains ordinary text in
+the routing search field and text editor.
+.RE
+.PP
+.B show-notices
+.RS 4
+Toggle notification history in the shared right-hand sidebar. Default: f3.
+Del or the acknowledgement button clears the current notice while retaining history.
+Numerical/text input, routing search and explicit bindings keep their use of Del.
+Enter and Escape keep their main-view roles. Press f3 again to close the panel.
+.RE
+.PP
+.B show-details
+.RS 4
+Toggle the right-hand details sidebar. Default: f4. The sidebar starts closed,
+follows the selected item, and can be scrolled with PageUp/PageDown or the mouse
+wheel over it. Below 80 columns it hides temporarily while preserving the toggle
+choice for the current TUI session. Help, notification history and details share
+one sidebar; selecting another panel replaces its content. None opens a modal window.
+.RE
+.PP
+.B edit-display-name / edit-note
+.RS 4
+Edit the selected scene, bus or automatic routing rule's display name or note.
+Defaults: f5 and f6. Available in their management menus and for a focused bus
+in the main view or matrix source. Display names do not change stable IDs.
+Enter saves, Escape cancels, Ctrl+U clears, Home/End moves to the first/last
+character and Backspace/Del deletes. Printable keys enter text even when bound
+to other tools. Names allow 256 UTF-8 bytes; single-line notes allow 1024.
+Help follows the text editor and actual bindings. Language switching and
+resizing retain the draft; rebuilding the target bus invalidates the editor.
+.RE
+.PP
+.B parameter-decrease-coarse / parameter-increase-coarse
+.RS 4
+Decrease or increase an effect parameter or fade field by ten ordinary steps.
+Defaults: comma and period. Ordinary adjustments follow volume-down/volume-up.
+.RE
+.PP
+.B parameter-decrease-fine / parameter-increase-fine
+.RS 4
+Decrease or increase by one tenth of an ordinary step. Defaults: [ and ].
+.RE
+.PP
+.B parameter-reset
+.RS 4
+Reset the selected effect parameter to its default, or reset the selected fade
+field. Default: Backspace. Confirm opens numerical input and does not reset.
+Inside numerical input, Backspace deletes text; Escape cancels.
+.RE
+.PP
 .B manage-scenes
 .RS 4
 Open the scene save, load, delete and startup restoration selection menu.
@@ -169,20 +226,41 @@ selected source and target nodes. The default binding is A.
 .PP
 .B diagnostics
 .RS 4
-Open live per-channel peak/RMS/overload, CPU/memory, profiler and anomaly
-monitoring for the focused node or routing source. Default i.
+Open LUFS M/S/I, 4x true peaks, optional spectrum, per-channel peak/RMS/overload,
+CPU/memory, profiler and anomaly monitoring for the focused node or routing
+source. Space pauses/continues integrated measurement; f toggles spectrum.
+Default i.
+.RE
+.PP
+.B manage-maintenance
+.RS 4
+Open whole-configuration export/import preview and diagnostic packages.
+Import validates all managed formats, shows per-file changes and keeps an
+automatic backup of the previous directory. Long operations run asynchronously;
+quitting waits for them to complete. Default O.
 .RE
 .PP
 .B manage-recording
 .RS 4
-Open bounded audio cache creation, multitrack recording and export controls.
+Open bounded audio cache creation, multitrack recording, export, recorded-session
+browsing and playback controls. The player uses the configured mute key on track
+rows; Enter also toggles track mute, and Space plays/pauses.
 Completed capture sessions survive TUI exit. Default R.
 .RE
 .PP
 .B manage-automation
 .RS 4
 Open automation, fades and MIDI/OSC management. The default key is o.
-Complex rule definitions and external mappings are stored separately in
+Choose Edit configuration to edit draft rules, nested conditions, action
+sequences and MIDI/OSC mappings. Enter edits, Escape goes back, F1 shows
+contextual help and F4 shows complete details. Saving validates and atomically
+replaces the configuration, refusing changes made by another editor or CLI.
+Language switches and resizing retain drafts. New/copied rules start disabled.
+Save the MIDI device and start the engine before choosing Learn MIDI message
+inside a rule's MIDI mapping. Confirm the captured message, then save the draft.
+Learning shares the reader, temporarily suppresses MIDI actions in that scope
+and ends on cancel, timeout, disconnect, reload or owner exit.
+Definitions and external mappings are stored in
 $XDG_CONFIG_HOME/pipemixer/automation.json (or ~/.config/pipemixer/automation.json).
 .RE
 .PP

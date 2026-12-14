@@ -13,10 +13,14 @@
 #include "pw/managed.h"
 #include "pw/effect-chain.h"
 #include "scene.h"
+#include "labels.h"
 #include "route-rules.h"
 #include "monitor.h"
 #include "diagnostics.h"
+#include "maintenance.h"
 #include "recorder.h"
+#include "recording-session.h"
+#include "playback.h"
 #include "automation.h"
 #include "automation-config.h"
 #include "eventloop.h"
@@ -137,6 +141,16 @@ int cli_parse(int argc, char **argv, struct cli_request *request) {
     int min_args = 0, max_args = 0;
     bool has_target = false;
 
+    if (!strcmp(command, "get-object-info") || !strcmp(command, "set-display-name") || !strcmp(command, "set-note")) {
+        bool get = !strcmp(command, "get-object-info"), note = !strcmp(command, "set-note");
+        if (argc != (get ? 3 : 4) || !labels_valid_kind(argv[1]) || !labels_valid_id(argv[2]))
+            return usage("get-object-info scene|bus|rule NAME | set-display-name scene|bus|rule NAME TEXT | set-note scene|bus|rule NAME TEXT");
+        if (!get && !labels_valid_text(argv[3], note ? LABEL_NOTE_LIMIT : LABEL_NAME_LIMIT))
+            return usage("text must be a single UTF-8 line, at most 256 bytes for a display name or 1024 bytes for a note");
+        request->command = CLI_OBJECT_INFO; request->kind = argv[1]; request->target = argv[2];
+        request->index = get ? 0 : note ? 2 : 1; request->source = get ? NULL : argv[3]; return 0;
+    }
+
     if (!strcmp(command,"import-automation") || !strcmp(command,"check-automation") || !strcmp(command,"enable-automation") || !strcmp(command,"trigger-automation")) {
         bool enable=!strcmp(command,"enable-automation"),check=!strcmp(command,"check-automation"),trigger=!strcmp(command,"trigger-automation");
         if(argc!=(enable?3:2)&&!(check&&argc==1))return usage("import-automation FILE | check-automation [FILE] | enable-automation NAME on|off | trigger-automation NAME");
@@ -163,6 +177,49 @@ int cli_parse(int argc, char **argv, struct cli_request *request) {
         if(errno||end==argv[param?3:2]||*end||!isfinite(value)||(!param&&(value<0||value>150))||!parse_unsigned(argv[count-1],&duration)||duration<20||duration>3600000)return usage("fade value must be finite, volume 0..150 percent, duration 20..3600000 ms");
         if(argc>count&&strcmp(argv[count],"linear")&&strcmp(argv[count],"smooth"))return usage("fade curve must be linear or smooth");
         request->command=CLI_AUTOMATION;request->kind=command;request->target=argv[1];request->channel=param?argv[2]:NULL;request->value=value;request->index=duration;request->mute=argc>count&&!strcmp(argv[count],"smooth");return 0;
+    } else if (!strcmp(command, "play-recording") || !strcmp(command, "__playback-worker")) {
+        bool worker = !strcmp(command, "__playback-worker"); unsigned fd;
+        if (argc < (worker ? 4 : 2) || argc > (worker ? 4 : 3) || !*argv[1]
+            || (argc > 2 && strlen(argv[2]) >= 512)
+            || (worker && (!parse_unsigned(argv[3], &fd) || fd > INT_MAX)))
+            return usage("play-recording SESSION_DIRECTORY [OUTPUT_NODE]");
+        request->command = worker ? CLI_PLAYBACK_WORKER : CLI_PLAYBACK; request->kind = command;
+        request->target = argv[1]; request->destination = argc > 2 ? argv[2] : NULL;
+        if (worker) request->worker_ready_fd = fd;
+        return 0;
+    } else if (!strcmp(command, "playback-status") || !strcmp(command, "stop-playback")
+        || !strcmp(command, "pause-playback") || !strcmp(command, "seek-playback")
+        || !strcmp(command, "loop-playback") || !strcmp(command, "mute-playback")) {
+        request->command = CLI_PLAYBACK; request->kind = command;
+        unsigned op = !strcmp(command, "playback-status") ? PLAYBACK_STATUS : !strcmp(command, "stop-playback") ? PLAYBACK_STOP
+            : !strcmp(command, "pause-playback") ? PLAYBACK_PAUSE : !strcmp(command, "seek-playback") ? PLAYBACK_SEEK
+            : !strcmp(command, "loop-playback") ? PLAYBACK_LOOP : PLAYBACK_MUTE;
+        request->index = op;
+        int count = op == PLAYBACK_STATUS || op == PLAYBACK_STOP ? 1 : op == PLAYBACK_MUTE ? 3 : 2;
+        if (op == PLAYBACK_LOOP && argc == 3) count = 3;
+        if (argc != count) return usage("playback-status | stop-playback | pause-playback on|off | seek-playback SECONDS | loop-playback off|START END | mute-playback TRACK on|off");
+        if (op == PLAYBACK_PAUSE || op == PLAYBACK_MUTE) {
+            const char *value = argv[op == PLAYBACK_MUTE ? 2 : 1];
+            if (strcmp(value, "on") && strcmp(value, "off")) return usage("playback control accepts on or off");
+            request->mute = !strcmp(value, "on");
+            if (op == PLAYBACK_MUTE && (!parse_unsigned(argv[1], &request->monitor_action) || !request->monitor_action || request->monitor_action > CAPTURE_TRACK_LIMIT)) return usage("track must be 1..8");
+        }
+        if (op == PLAYBACK_SEEK || (op == PLAYBACK_LOOP && argc == 3)) {
+            char *end; errno = 0; request->value = strtod(argv[1], &end);
+            if (errno || end == argv[1] || *end || !isfinite(request->value) || request->value < 0) return usage("playback time must be a finite nonnegative number of seconds");
+            if (op == PLAYBACK_LOOP) {
+                errno = 0; request->second_value = strtod(argv[2], &end);
+                if (errno || end == argv[2] || *end || !isfinite(request->second_value) || request->second_value <= request->value) return usage("loop end must be greater than start");
+                request->mute = true;
+            }
+        } else if (op == PLAYBACK_LOOP && strcmp(argv[1], "off")) return usage("loop-playback off|START_SECONDS END_SECONDS");
+        return 0;
+    } else if (!strcmp(command, "list-recordings") || !strcmp(command, "recording-info")) {
+        bool list = !strcmp(command, "list-recordings");
+        if (argc < (list ? 1 : 2) || argc > 2 || (argc == 2 && !*argv[1]))
+            return usage("list-recordings [DIRECTORY] | recording-info SESSION_DIRECTORY");
+        request->command = CLI_RECORDING_LIBRARY; request->kind = command;
+        request->target = argc == 2 ? argv[1] : NULL; return 0;
     } else if (!strcmp(command, "start-history") || !strcmp(command, "__capture-worker")) {
         bool worker = !strcmp(command, "__capture-worker");
         unsigned seconds, ready = 0;
@@ -186,12 +243,22 @@ int cli_parse(int argc, char **argv, struct cli_request *request) {
             return usage("history-status/stop-history/stop-recording NAME | export-history/record-history NAME NEW_DIRECTORY [SECONDS] | list-history");
         request->command = CLI_CAPTURE; request->kind = command; request->target = list ? NULL : argv[1];
         request->destination = export ? argv[2] : NULL; request->index = seconds; return 0;
-    } else if (!strcmp(command, "diagnostics") || !strcmp(command, "meter")) {
-        bool meter = !strcmp(command, "meter"); unsigned duration = 1000;
+    } else if (!strcmp(command,"export-config")||!strcmp(command,"diagnostic-package")) {
+        if(argc>2||(argc==2&&!*argv[1]))return usage("export-config [NEW_TAR] | diagnostic-package [NEW_TAR]");
+        request->command=CLI_MAINTENANCE;request->kind=command;request->target=argc==2?argv[1]:NULL;return 0;
+    } else if (!strcmp(command,"preview-config-import")||!strcmp(command,"import-config")) {
+        bool apply=!strcmp(command,"import-config");
+        if((!apply&&argc!=2)||(apply&&argc!=3&&argc!=5)||argc<2||!*argv[1]
+            ||(apply&&strcmp(argv[2],"--replace"))||(apply&&argc==5&&(strcmp(argv[3],"--expect")||strlen(argv[4])!=64)))
+            return usage("preview-config-import TAR | import-config TAR --replace [--expect PREVIEW_TOKEN]");
+        request->command=CLI_MAINTENANCE;request->kind=command;request->target=argv[1];request->source=argc==5?argv[4]:NULL;return 0;
+    } else if (!strcmp(command, "diagnostics") || !strcmp(command, "meter") || !strcmp(command, "analyze")) {
+        bool analysis=!strcmp(command,"analyze"),meter = !strcmp(command, "meter")||analysis; unsigned duration = analysis?3000:1000;
+        if(analysis&&argc>2&&!strcmp(argv[argc-1],"--spectrum")){request->analysis_spectrum=true;argc--;}
         if (argc < (meter ? 2 : 1) || argc > (meter ? 3 : 2)) return usage("diagnostics [MILLISECONDS] or meter TARGET [MILLISECONDS]");
         if (argc == (meter ? 3 : 2) && (!parse_unsigned(argv[argc-1], &duration) || duration < 100 || duration > 60000)) return usage("measurement duration must be 100..60000 ms");
         if (meter && !valid_target(argv[1])) return usage("invalid meter target");
-        request->command = meter ? CLI_METER : CLI_DIAGNOSTICS; request->target = meter ? argv[1] : NULL; request->index = duration; return 0;
+        request->command = analysis?CLI_ANALYZE:meter ? CLI_METER : CLI_DIAGNOSTICS; request->target = meter ? argv[1] : NULL; request->index = duration; return 0;
     } else if (!strcmp(command, "list-monitors") || !strcmp(command, "check-monitors")) {
         if (argc != 1) return usage("list-monitors and check-monitors take no arguments");
         request->command = !strcmp(command, "list-monitors") ? CLI_LIST_MONITORS : CLI_CHECK_MONITORS; return 0;
@@ -308,7 +375,12 @@ int cli_parse(int argc, char **argv, struct cli_request *request) {
             request->command = !strcmp(command, "get-startup-scene") ? CLI_GET_STARTUP_SCENE : CLI_RESTORE_STARTUP;
         }
         return 0;
-    } else if (!strcmp(command, "save-scene") || !strcmp(command, "load-scene") || !strcmp(command, "delete-scene")
+    } else if (!strcmp(command, "preview-scene-backup") || !strcmp(command, "restore-scene-backup")) {
+        if (argc != 1) return usage("backup preview and restore take no arguments");
+        request->command = !strcmp(command, "preview-scene-backup") ? CLI_PREVIEW_SCENE : CLI_LOAD_SCENE;
+        request->scene_backup = true;
+        return 0;
+    } else if (!strcmp(command, "save-scene") || !strcmp(command, "load-scene") || !strcmp(command, "preview-scene") || !strcmp(command, "delete-scene")
         || !strcmp(command, "check-scene") || !strcmp(command, "list-scenes")) {
         if (!strcmp(command, "list-scenes")) {
             if (argc != 1) return usage("list-scenes takes no arguments");
@@ -317,7 +389,7 @@ int cli_parse(int argc, char **argv, struct cli_request *request) {
             if (argc != 2 || !managed_valid_name(argv[1])) return usage("scene name must contain 1-48 letters, digits, '-' or '_'");
             request->target = argv[1];
             request->command = !strcmp(command, "save-scene") ? CLI_SAVE_SCENE : !strcmp(command, "load-scene") ? CLI_LOAD_SCENE
-                : !strcmp(command, "check-scene") ? CLI_CHECK_SCENE : CLI_DELETE_SCENE;
+                : !strcmp(command, "preview-scene") ? CLI_PREVIEW_SCENE : !strcmp(command, "check-scene") ? CLI_CHECK_SCENE : CLI_DELETE_SCENE;
         }
         return 0;
     } else if (!strcmp(command,"effect-chain") || !strcmp(command,"add-effect-stage") || !strcmp(command,"remove-effect-stage")
@@ -758,8 +830,10 @@ static const struct pipewire_events pipewire_events = {
 
 static void on_timeout(void *data, uint64_t expirations) {
     struct cli_state *state = data;
-    if(scene_job_error(state->scene_job,-ETIMEDOUT,"chain edit deadline exceeded")) {
-        struct timespec delay={.tv_sec=15};
+    char message[256];
+    snprintf(message,sizeof(message),"audio operation timed out after %u ms waiting for %s",state->request->timeout_ms,scene_job_stage(state->scene_job));
+    if(scene_job_error(state->scene_job,-ETIMEDOUT,message)) {
+        struct timespec delay={.tv_sec=40};
         pw_loop_update_timer(event_loop,state->timer,&delay,NULL,false);
         return;
     }
@@ -954,6 +1028,11 @@ static void evaluate_node(struct cli_state *state, struct cli_node *entry) {
         if (!entry->channels_seen || !entry->volume_seen ||
             entry->channel_count != entry->volume_count) return;
         if (!entry->volume_count) {
+            /* Native streams can publish empty Props before their negotiated
+             * Format supplies channel positions. Await that refresh instead
+             * of declaring a newly appearing stream uncontrollable. */
+            enum media_class class = node_media_class(entry->node);
+            if (class == STREAM_OUTPUT_AUDIO || class == STREAM_INPUT_AUDIO) return;
             finish(state, 3, "target has no volume channels");
             return;
         }
@@ -1155,6 +1234,18 @@ static void cli_evaluate(struct cli_state *state) {
         return;
     }
 
+    if (request->command == CLI_PREVIEW_SCENE) {
+        if (!graph_ready()) return;
+        char error[256] = {0};
+        struct scene_plan *plan = scene_preview(request->target, request->scene_backup, error, sizeof(error));
+        if (!plan) {
+            if (errno == EAGAIN) return;
+            finish(state, errno == ENOENT ? 3 : 1, "%s", error[0] ? error : strerror(errno)); return;
+        }
+        scene_plan_print(plan, request->json);
+        int status = scene_plan_blocked(plan) ? 3 : 0;
+        scene_plan_free(plan); finish(state, status, NULL); return;
+    }
     if (request->command == CLI_SAVE_SCENE || request->command == CLI_LOAD_SCENE) {
         if (!graph_ready()) return;
         char error[256] = {0};
@@ -1169,9 +1260,13 @@ static void cli_evaluate(struct cli_state *state) {
         if (request->command == CLI_SAVE_SCENE) result = scene_save(request->target, error, sizeof(error));
         else {
             if (!state->scene_job) {
-                state->scene_job = request->available_only ? scene_load_available(request->target, error, sizeof(error))
+                state->scene_job = request->scene_backup ? scene_load_backup(error, sizeof(error))
+                    : request->available_only ? scene_load_available(request->target, error, sizeof(error))
                                                           : scene_load(request->target, error, sizeof(error));
-                if (!state->scene_job) { finish(state, errno == ENOENT || errno == EEXIST || errno == ENOTUNIQ ? 3 : 1, "%s", error); return; }
+                if (!state->scene_job) {
+                    if (errno == EAGAIN) return;
+                    finish(state, errno == ENOENT || errno == EEXIST || errno == ENOTUNIQ ? 3 : 1, "%s", error); return;
+                }
             }
             result = scene_step(state->scene_job, error, sizeof(error));
         }
@@ -1487,6 +1582,9 @@ static void cleanup(struct cli_state *state) {
 }
 
 int cli_run(const struct cli_request *request) {
+    if(request->command==CLI_ANALYZE)return analysis_cli(request->target,request->index,request->json,request->timeout_ms,request->analysis_spectrum);
+    if (request->command == CLI_PLAYBACK_WORKER)
+        return playback_worker(request->target, request->destination, request->worker_ready_fd);
     if (request->command == CLI_AUTOMATION_DAEMON) return automation_run(request->worker_ready_fd);
     if (request->command == CLI_CAPTURE_WORKER)
         return capture_worker(request->target, request->index, request->sources, request->n_sources, request->worker_ready_fd);
@@ -1543,6 +1641,29 @@ int cli_run(const struct cli_request *request) {
 }
 
 int cli_offline(const struct cli_request *request) {
+    if(request->command==CLI_MAINTENANCE)return maintenance_cli(request->kind,request->target,request->source,request->json);
+    if (request->command == CLI_PLAYBACK)
+        return playback_cli(request->kind, request->target, request->destination,
+            &(struct playback_request){.operation=request->index, .track=request->monitor_action,
+                .enabled=request->mute, .seconds=request->value, .end_seconds=request->second_value},
+            request->json, request->timeout_ms);
+    if (request->command == CLI_RECORDING_LIBRARY)
+        return recorded_library_cli(request->kind, request->target, request->json);
+    if (request->command == CLI_OBJECT_INFO) {
+        struct object_label label;
+        int result = request->index ? labels_update(request->kind, request->target, request->index == 2, request->source)
+                                    : labels_read(request->kind, request->target, &label);
+        if (result < 0) { fprintf(stderr, "pipemixer: cannot %s object information: %s\n", request->index ? "save" : "read", strerror(-result)); return 1; }
+        if (!request->index) {
+            if (request->json) {
+                fputs("{\"kind\":", stdout); print_json_string(request->kind);
+                fputs(",\"name\":", stdout); print_json_string(request->target);
+                fputs(",\"display_name\":", stdout); print_json_string(label.display_name);
+                fputs(",\"note\":", stdout); print_json_string(label.note); puts("}");
+            } else printf("%s %s\nDisplay name: %s\nNote: %s\n", request->kind, request->target, label.display_name, label.note);
+        }
+        return 0;
+    }
     if(request->command==CLI_AUTOMATION&&(streq(request->kind,"import-automation")||streq(request->kind,"check-automation")||streq(request->kind,"enable-automation"))){
         char error[256]={0};int result;
         if(streq(request->kind,"import-automation"))result=automation_config_import(request->target,error,sizeof(error));

@@ -67,7 +67,61 @@ counts and recent errors. Unavailable profiler measurements are explicit.
 Measure per-channel sample peak, RMS, peak hold, clipped samples (absolute value
 at least 1) and invalid samples. Duration uses the same bounds as diagnostics.
 These commands extend the default timeout to measurement duration plus 5000 ms.
-Meters do not calculate LUFS, intersample true peak or frequency spectra.
+.TP
+.B analyze TARGET [MILLISECONDS] [--spectrum]
+Measure LUFS M (400 ms), S (3 seconds), gated I, maxima and per-channel
+4x-oversampled true peaks in dBTP. Duration is 100..60000 ms (default 3000).
+Uses a 48 kHz monitoring stream and standard channel maps of up to eight
+channels; unknown multichannel layouts report unsupported LUFS. Silence and
+incomplete windows are null in JSON. True peaks are maxima since measurement
+start. K weighting and absolute/relative gates follow BS.1770-5 and EBU Tech
+3341. Integrated measurement retains exact block energies for up to 24 hours.
+The TUI diagnostic panel updates M/S at 10 Hz, supports Space to pause/continue
+I and Enter on a normal meter row to reset. Ordinary meter remains lightweight.
+.PP
+The optional spectrum uses a 2048-point Hann FFT at 10 Hz, 16 frequency bands,
+and channel-averaged power in dBFS RMS. Opposite-phase channels do not cancel.
+It starts disabled; press f in diagnostics to toggle it. FFT bins are 23.4 Hz
+apart at 48 kHz. RMS values use a full-scale constant reference, so a full-scale
+sine has approximately -3.01 dBFS RMS total power.
+.TP
+.B export-config [NEW_TAR]
+Export the complete application configuration tree, excluding lock and
+temporary files, to a mode-0600 ustar file with a versioned SHA-256 manifest.
+Existing output files are never overwritten. Without a path, use
+$XDG_STATE_HOME/pipemixer/backups (default ~/.local/state/pipemixer/backups).
+Recordings and runtime audio state are separate. Custom INI files outside
+the application configuration directory are not included.
+.TP
+.B preview-config-import TAR
+Validate a configuration package and all managed configuration schemas without
+replacing files. Report added, replaced, removed and unchanged files, and a
+preview token. Works without PipeWire.
+.TP
+.B import-config TAR --replace [--expect PREVIEW_TOKEN]
+Replace the complete configuration directory after validation. Files absent
+from the package are removed from the active directory. Retain its predecessor
+as pipemixer.before-import-* beside it. Atomic directory exchange requires Linux
+renameat2 support; unsupported filesystems fail before replacement. Finalization
+rename/sync failures restore the original directory. --expect rejects changes
+to the source configuration or package contents since preview. A stable parent
+lock coordinates application writers; active scene operations must finish first.
+Restart the TUI for imported bindings/layout; running routing and automation
+engines reload. Saved scenes are not loaded by import.
+.PP
+Packages accept regular files only, at most 1024 files, 4 MiB per file and
+16 MiB total payload. Absolute/traversing paths, links, unsupported versions,
+duplicate paths and checksum mismatches are rejected. Imported files/directories
+use mode 0600/0700.
+.TP
+.B diagnostic-package [NEW_TAR]
+Create a mode-0600 diagnostic ustar package in
+$XDG_STATE_HOME/pipemixer/support by default. Include a configuration snapshot,
+bounded read-only graph/profiler/engine reports, selected system files and up to
+16 application log tails of 64 KiB each. Command output is limited to 128 KiB
+per report with a 2400 ms deadline; failed/unavailable reports remain explicit.
+Recordings, process environments and SSH files are excluded. Press O in the
+TUI for configuration export/import and one-click diagnostic collection.
 .TP
 .B start-history NAME SECONDS NODE...
 Start a detached bounded audio cache: 1..8 unique sources, 1..120 seconds,
@@ -114,6 +168,42 @@ $XDG_STATE_HOME/pipemixer/recordings or ~/.local/state/pipemixer/recordings;
 on small boards choose mounted storage. /tmp may be a RAM filesystem.
 SIGKILL/power loss may lose the latest checkpoint interval. Metadata reports
 frame ranges, sources, gaps, capture drops and segment details.
+.TP
+.B list-recordings [DIRECTORY]
+List recorded sessions with durations, tracks and completion/error state.
+Defaults to the TUI recording directory. With --json, print an array.
+.TP
+.B recording-info SESSION_DIRECTORY
+Inspect a session and its sources, gaps and segments, without PipeWire.
+.TP
+.B play-recording SESSION_DIRECTORY [OUTPUT_NODE]
+Play a finalized version 1 session with 1..8 stereo 48 kHz float32 WAV tracks.
+Tracks share one timeline and are mixed into the selected sink/bus, or the
+current default sink when omitted. Supports segmented recordings and history
+exports. Memory is bounded; files are not modified. Stop the existing player
+before opening another take or changing output. Playback continues after TUI
+exit but is not restored after reboot. Output loss stops audio without fallback.
+.TP
+.B playback-status
+Report state, position, output, loop range, mute mask, CPU/RSS and audio counters.
+With --json, print a JSON object. Mute mask bit zero corresponds to track 1.
+.TP
+.B pause-playback on|off
+Pause or resume. Resuming a finished take replays it from the beginning.
+.TP
+.B seek-playback SECONDS
+Seek to a time in seconds, including fractional values, also while paused.
+With looping enabled, the position must lie within its half-open interval.
+.TP
+.B loop-playback off|START_SECONDS END_SECONDS
+Disable looping or enable an interval with an exclusive end. A position outside
+the new interval returns to its start.
+.TP
+.B mute-playback TRACK on|off
+Mute/unmute a 1-based track without changing the shared playback timeline.
+.TP
+.B stop-playback
+Stop and release the current player in this config-directory scope.
 .TP
 .B get-volume TARGET [CHANNEL]
 Print channel volumes in percent. With CHANNEL, print one numeric value.
@@ -261,6 +351,23 @@ Compressor controls use dB, milliseconds and a dimensionless ratio; limiter
 Ceiling dB limits digital samples at that processor's output, without lookahead
 or intersample true-peak detection. Stereo detectors are independent.
 .TP
+.B get-object-info scene|bus|rule NAME
+Read an object's display name and note. Accepts JSON and does not require
+PipeWire. Missing display metadata returns empty fields.
+.TP
+.B set-display-name scene|bus|rule NAME TEXT
+Atomically save a UTF-8 display name, up to 256 bytes. Stable IDs, node names
+and routing definitions remain unchanged. Empty text clears the field.
+.TP
+.B set-note scene|bus|rule NAME TEXT
+Atomically save a single-line UTF-8 note, up to 1024 bytes. Control characters
+and newlines are rejected. Both setters work without PipeWire and may assign
+metadata before creating the object. Files use mode 0600 under the config
+directory's labels/; audio scene JSON does not embed this directory. Deleting a
+scene/rule clears its metadata; removed buses retain it for same-ID recreation.
+The TUI uses F5/F6 in object menus, follows configured bindings in F1 help,
+and retains text drafts across language switches and resizing.
+.TP
 .B save-scene NAME
 Atomically save the audio graph, managed path definitions, DSP parameters,
 channel volumes, mute, stream destinations and defaults using stable names.
@@ -270,7 +377,25 @@ Version 2 also saves hardware device/profile names and per-node hardware routes.
 Restore a scene, recreating missing managed paths and reusing matching ones.
 External nodes must be present. Extra links between saved nodes are removed;
 unlisted managed paths are retained. The default timeout is 30 seconds.
-Runtime failure removes newly created paths; existing state may need reloading.
+Before changing audio, save a complete pre-load snapshot. Runtime error,
+timeout or cancellation restores the previous paths, hardware profiles/routes,
+parameters, defaults and connections while holding the scene lock.
+Recovery waits up to 30 seconds; missing external endpoints are reported and
+remaining paths continue restoring. The snapshot is retained.
+.TP
+.B preview-scene NAME
+Read the current audio state and print planned changes without applying them.
+Accepts JSON. Exit code 3 indicates blocking requirements. The TUI opens this
+preview before loading; Apply checks that audio, object generations, rules
+and scene content are unchanged, otherwise a refreshed preview is required.
+.TP
+.B preview-scene-backup
+Preview restoring the last pre-load snapshot. Accepts JSON.
+.TP
+.B restore-scene-backup
+Restore the last pre-load snapshot, also removing managed paths added since
+that snapshot. Save the current state as the next backup before applying.
+Required external devices and application streams must be present.
 .TP
 .B list-scenes
 List saved scene names, optionally as JSON. Does not require PipeWire.
@@ -299,6 +424,9 @@ The default timeout is 30 seconds. Saved scene files are not modified.
 .PP
 Scenes are stored under $XDG_CONFIG_HOME/pipemixer/scenes, falling back to
 $HOME/.config/pipemixer/scenes. Scene names use the managed name rules.
+The single pre-load snapshot is scene-backup.json in the configuration
+directory, outside the scene list, with mode 0600. Forced termination or
+power loss requires manually restoring the retained snapshot after restart.
 Custom effect graphs are embedded. Version 2 restores hardware profiles, waits
 for their nodes, selects hardware routes, then restores parameters and links.
 Version 1 remains readable without hardware mode changes. Startup restoration
@@ -494,6 +622,10 @@ Manage audio history and multitrack recording. Toggle source membership with
 Enter/Space, then start a 10/30-second cache. Export recent/all cached audio,
 start/stop continuous recording or stop the cache. Displays CPU, memory, disk
 space, source availability and drops. Completed sessions survive closing TUI.
+Recorded sessions opens the library and player: choose output, play/pause with
+Space, enter position/loop times, or select a track and confirm/mute to toggle it.
+F4 shows full file/source details and performance counters. Closing the TUI
+keeps playback running; Current playback reopens it. Stop before changing output.
 .TP
 .B b
 Create a stereo bus, create an independent send from the focused audio node,
@@ -540,6 +672,27 @@ for the automation menu. Select a node first to edit its volume fade, or an
 effect node to choose a continuous parameter. Use h/l to adjust the target,
 duration and curve; select Run fade to execute. The menu also enables rules,
 runs their actions, cancels fades and displays MIDI/OSC status.
+.PP
+Choose Edit configuration to add, copy or delete rules, edit nested AND/OR/NOT
+conditions, reorder all action types and edit MIDI/OSC/interval triggers.
+Targets can be selected from existing objects or entered by stable name.
+Numeric fields provide direct input, units and available control bounds.
+New/copied rules start disabled. Changes remain in a draft until Save
+configuration; Escape goes back and leaving an unsaved draft requires
+confirmation. F1/F4 show contextual help/full details, while language changes
+and resizing preserve drafts. Save validates the full file, checks for outside
+changes under the import/enable lock and atomically writes mode 0600.
+A running engine reloads it, resets rule state/queues and cancels owned fades;
+saving does not start a stopped engine.
+.PP
+After saving the MIDI device and starting the engine, choose Learn MIDI message
+in the rule's MIDI mapping. Operate a CC, Note or Program Change control,
+confirm its type/channel/number/edge, then save the draft separately.
+Learning shares the engine's reader and temporarily suppresses MIDI actions
+in that scope; other input types and already started tasks continue.
+Cancel, a 15-second deadline, disconnect, configuration reload or owner exit
+ends learning. One editor owns each session; concurrent editors cannot take
+it over. Unsupported MIDI messages are ignored.
 .PP
 .B fade-volume TARGET PERCENT MS [linear|smooth]
 and

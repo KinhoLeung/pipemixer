@@ -1,5 +1,67 @@
 # Board integration tests
 
+UI usability tests use isolated config/state paths and virtual endpoints.
+With a candidate in `/tmp/board`, run each stage after implementing it:
+
+```sh
+export PIPEMIXER_BINARY=/tmp/board/pipemixer
+python3 /tmp/board/board_usability.py --stage help
+python3 /tmp/board/board_usability.py --stage status
+python3 /tmp/board/board_usability.py --stage layout
+python3 /tmp/board/board_usability.py --stage anchor
+# Or --stage all for the complete flow.
+```
+
+They observe actual PTY cells and check configured/unbound keys, docked help
+with normal main-view input and menu selection, responsive notification-history/details footer hints,
+their F7/F8 remaps and removal after unbinding, continued WAV recording, stalled-worker response,
+centered-menu mouse hitboxes, visible narrow tabs, 1x1 through 160x30 resizing,
+and complete Chinese labels. The anchor stage checks device/monitor/diagnostics/
+effect/fade/history-source popup placement in the main view and routing matrix,
+actual mouse picking, dynamic row replacement, missing/recreated sources,
+single-node and ambiguous groups, and centered global panels. Keep existing
+board layouts stable while checking the original-object invariants. Monitor
+tests read their automatically created
+name and can coexist with an existing monitor1. For a reproducible crash, the
+PTY harness supports `PIPEMIXER_TUI_DEBUGGER=/path/to/gdb` and writes its debugger
+log to `/tmp/board/ui-backtrace.log`.
+
+The native menu-cell test exercises CJK clipping, reverse-video selection,
+blank-row navigation, scroll arrows/page boundaries and extreme resize recovery
+under ASan/UBSan:
+
+```sh
+cc -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc \
+  $(pkg-config --cflags ncursesw) tests/menu_layout_test.c src/tui/menu.c \
+  src/tui/text.c src/collections/wstring.c src/xmalloc.c src/log.c src/i18n.c \
+  -o /tmp/pipemixer-menu-layout-test $(pkg-config --libs ncursesw)
+ASAN_OPTIONS=detect_leaks=0 /tmp/pipemixer-menu-layout-test
+```
+
+The routing label test checks hardware model names, capture/monitor distinction,
+duplicate and truncated Chinese names, preserved channel suffixes, displayed-name
+search, bus display names/notes, duplicate-name disambiguation and stable group keys.
+It stubs the graph and needs PipeWire/SPA headers
+without a running server. Adjust the SDK path for your host:
+
+```sh
+SDK_SYSROOT=/home/kinho/Lyra-sdk/buildroot/output/rockchip_rk3506_luckfox/host/arm-buildroot-linux-gnueabihf/sysroot
+cc -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -D_GNU_SOURCE \
+  -Isrc -I"$SDK_SYSROOT/usr/include/pipewire-0.3" \
+  -I"$SDK_SYSROOT/usr/include/spa-0.2" $(pkg-config --cflags ncursesw) \
+  tests/routing_labels_test.c src/tui/routing-view.c src/tui/text.c \
+  src/labels.c src/collections/dict.c src/utils.c src/xmalloc.c src/i18n.c src/log.c \
+  -o /tmp/pipemixer-routing-labels-test $(pkg-config --libs ncursesw)
+ASAN_OPTIONS=detect_leaks=0 /tmp/pipemixer-routing-labels-test
+```
+
+`board_routing_ux.py` checks actual terminal cells for readable target headers,
+monitor markers, duplicate Chinese port/node IDs, cursor totals, connection
+counts and state badges. It also covers the column-header divider and clicks on
+it, bracketed focus, single/double-click connections, unused grid/footer hitboxes
+and all three sidebars across 30–160
+columns. It uses isolated files and endpoints, preserving the original graph.
+
 The localization text/locale test also runs on a native host with UTF-8 locales
 and ncursesw. It checks malformed UTF-8 without mutating an existing string,
 translated parameter IDs and positional formats, and actual curses cells at
@@ -11,6 +73,94 @@ cc -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc \
   src/collections/wstring.c src/xmalloc.c -o /tmp/pipemixer-i18n-test \
   $(pkg-config --libs ncursesw)
 ASAN_OPTIONS=detect_leaks=0 /tmp/pipemixer-i18n-test
+```
+
+## Object display names, notes and shared help
+
+Run the three stages sequentially after copying the current helpers to the board:
+
+```sh
+export PIPEMIXER_BINARY=/tmp/board/pipemixer
+python3 /tmp/board/board_object_labels.py --stage scenes
+python3 /tmp/board/board_object_labels.py --stage buses
+python3 /tmp/board/board_object_labels.py --stage rules
+```
+
+Each stage uses its own `/tmp/board/object-label-config/STAGE` directory and
+refuses to replace an existing one. Test files remain for inspection. Before
+removing a completed fixture to repeat a stage, verify its saved original scene
+against the live state and make sure no fixture workers remain. Tests compare
+the original graph IDs, full scene including configured/effective defaults, and
+the hashes of the user's config files.
+
+Scene checks cover Chinese, quotes, backslashes, printable tool keys and Unicode
+characters whose code points overlap curses key constants; character-wise cursor
+edits; cancellation; F2 and 8×30–160-column resizing; preview notes; persistence;
+deleted targets; invalid text and F9/F10 remaps in contextual help. Bus checks
+cover management/main/target/matrix displays, live CLI updates, ID/note search,
+same-ID recreation, stale node guards and automatic creation skipping retained
+labels. The captured tone must retain its level and the graph/parameters must
+remain unchanged after label edits. Rule checks keep definitions and link IDs
+stable during edits, then exercise priority, enable/disable, alias badges,
+disconnect feedback, preview details, duplicate names and metadata deletion.
+
+The native metadata test covers validation, malformed files, atomic field
+updates, permissions, kind isolation and cache invalidation without PipeWire:
+
+```sh
+SDK_SYSROOT=/home/kinho/Lyra-sdk/buildroot/output/rockchip_rk3506_luckfox/host/arm-buildroot-linux-gnueabihf/sysroot
+cc -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc \
+  -I"$SDK_SYSROOT/usr/include/spa-0.2" $(pkg-config --cflags ncursesw) \
+  tests/labels_test.c src/labels.c src/utils.c src/collections/dict.c \
+  src/xmalloc.c src/log.c -o /tmp/pipemixer-labels-test \
+  $(pkg-config --libs ncursesw)
+ASAN_OPTIONS=detect_leaks=0 /tmp/pipemixer-labels-test
+```
+
+## Automation configuration editor and MIDI learning
+
+```sh
+export PIPEMIXER_BINARY=/tmp/board/pipemixer
+python3 /tmp/board/board_automation_editor.py --stage definitions
+python3 /tmp/board/board_automation_editor.py --stage mappings
+python3 /tmp/board/board_automation_editor.py --stage learn
+```
+
+Run sequentially. Each stage refuses to replace an existing
+`/tmp/board/automation-editor-config/STAGE` and retains its files for inspection.
+Verify its original scene against the live state and remove only the completed
+stage's owned directory before repeating it. Helpers compare full audio state,
+configured/effective defaults, graph IDs and user config hashes after cleanup.
+MIDI uses a raw PTY character device; physical controller hardware is not covered.
+OSC tests need a working local IPv4 route (normally loopback). The external-control
+helper also accepts `PIPEMIXER_TEST_OSC_HOST` for another configured local address.
+
+Definitions exercise nested conditions, AND/OR preservation, thresholds/timing,
+action add/copy/delete/move/conversion, disabled new rules, draft/discard/quit,
+outside-CLI conflicts, F1/F2, tiny/wide resize, right-click numeric cancellation,
+main-view shortcut isolation and real multi-step execution. Actual effect/parameter
+pickers verify known bounds, translated numeric drafts and parameter fades.
+Mapping checks author complete OSC/MIDI definitions through the TUI, preserve a
+quoted Unicode device path, run actual CC/Note/Program/OSC traffic, change direct
+control explicitly, hot-reload rules, edit periodic triggers and disable MIDI.
+Learning checks shared-reader suppression, unsupported messages, explicit
+confirmation/save, timeout/cancel, a second editor, killed owner, device loss,
+reconnection, outside changes and IPC lease ownership/device/duration validation.
+
+The native document test checks schema roundtrips, eight nested conditions,
+atomic mode-0600 writes, preserved fields, validation, CLI conflicts and busy locks.
+It stubs path/ID validation and unused meter destruction without an audio server:
+
+```sh
+SDK_SYSROOT=/home/kinho/Lyra-sdk/buildroot/output/rockchip_rk3506_luckfox/host/arm-buildroot-linux-gnueabihf/sysroot
+cc -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
+  -ffunction-sections -fdata-sections -Isrc \
+  -I"$SDK_SYSROOT/usr/include/pipewire-0.3" -I"$SDK_SYSROOT/usr/include/spa-0.2" \
+  $(pkg-config --cflags ncursesw) tests/automation_document_test.c \
+  src/automation-config.c src/utils.c src/xmalloc.c src/log.c \
+  -Wl,--gc-sections -o /tmp/pipemixer-automation-document-test \
+  $(pkg-config --libs ncursesw) -lm
+ASAN_OPTIONS=detect_leaks=0 /tmp/pipemixer-automation-document-test
 ```
 
 Run against an existing PipeWire session with WirePlumber, Python 3, `pw-cli`,
@@ -57,6 +207,8 @@ python3 /tmp/board/board_recording.py
 python3 /tmp/board/board_monitoring_resources.py
 python3 /tmp/board/board_capture_control.py
 python3 /tmp/board/board_scenes.py
+python3 /tmp/board/board_scene_transactions.py
+python3 /tmp/board/board_scene_preview.py
 python3 /tmp/board/board_recovery.py
 python3 /tmp/board/board_profiles.py
 python3 /tmp/board/board_rules.py
@@ -133,6 +285,17 @@ python3 /tmp/board/board_monitor_ui.py
   malformed/cyclic scenes, atomic concurrent writes, offline listing and TUI
   save/load/delete. Uses a separate config directory under `/tmp/board` and
   restores the previous defaults after testing.
+- Scene transactions: late feedback failure, replacement-worker failure,
+  CLI/TUI cancel/exit and deadlines; independent recovery after a missing
+  endpoint; real hardware Profile/Route restoration across new node generations;
+  preserved live parameters/recovery ledger and actual PCM. Complete pre-load
+  snapshots remain in the isolated test directory with mode 0600.
+- Scene preview: read-only text/JSON diffs, absent nodes/ports and invalid
+  controls, stale live state/scene file checks before TUI apply, Chinese/narrow
+  reflow, configured/effective default restoration, removal of extra managed
+  paths on snapshot restore, and automatic-rule hints for manually created glob
+  matches with priority suppression. Uses isolated paths/configs and verifies
+  the full original board state after cleanup.
 - Selective recovery: late/returning endpoint channel gains, mute, defaults,
   skipped send creation, repeated source/send generation changes, preserved
   live bus/EQ/send values, engine restart ledger, application stream target
@@ -326,3 +489,185 @@ confirmed switch visible through a fresh metadata query. With the patched module
 the default switch and the preexisting metadata watcher must both update. It
 always resumes the exporter and restores its own bus/default fixture; run it in
 the isolated board test session rather than during a live performance.
+
+## Remaining TUI interaction checks
+
+`board_interaction.py`, `board_routing_ux.py` and `board_parameter_ux.py` run on
+real curses PTYs with isolated config/state directories and preserve the original
+graph node, port and link IDs. Run them sequentially; they share the fixture
+directory `/tmp/board/usability-fixture` and refuse to replace an existing one.
+
+```sh
+python3 /tmp/board/board_interaction.py
+python3 /tmp/board/board_routing_ux.py
+python3 /tmp/board/board_parameter_ux.py
+```
+
+The interaction test observes swapped feedback/status rows, sticky errors,
+explicit acknowledgement, notification history, short successes, single/double
+clicks and the shared F1/F3/F4 sidebar. It starts closed, remains available
+without capturing volume/mute controls, follows selection, and scrolls complete
+Chinese names with PageUp/PageDown or its mouse wheel. Checks include toggling
+between help, details and notifications, menus, error acknowledgement by Del/button
+without consuming Enter or editing/search keys, the 80-column visibility boundary,
+remembered choices while hidden, and extreme resize recovery. Routing tests
+inspect the actual terminal reverse/bold attributes, friendly device/channel
+headers, the source → target state and deliberate connections/folding. Parameter
+tests cover direct input, limits/nonfinite/integer validation, normal/coarse/fine
+steps, independent resets, custom controls, exponent input, contextual sidebar help, stale
+objects, real fades, effective remaps and Chinese numerical input/error/help
+messages. Their custom-filter PCM check uses a
+private virtual sink with `node.driver=true`, so it does not depend on an active
+USB audio clock; it verifies the captured gain ratio and removes the clock.
+
+## Effect rebuild and terminal resize regression
+
+`board_ui_transition.py` observes every changed PTY frame during effect-chain
+add, move, removal and an unedited preset's first bypass. It checks both input
+and output tabs, the selected row, attached menu position, processor list and
+dependent Send connections/gain. A normal chain whose name starts with
+`pmcheck_` stays visible and editable while private validation nodes stay hidden.
+
+```sh
+python3 /tmp/board/board_ui_transition.py
+```
+
+The suite uses `/tmp/board/ui-transition-fixture`, refuses to replace an existing
+fixture, and removes its own chains, Send and virtual sink on exit. Select the
+binary with `PIPEMIXER_BINARY` and the frame-record directory with
+`PIPEMIXER_UI_RECORDS`. `--stage effects`, `--stage layout` and `--stage cells`
+run subsets; `--observe` records the original visible regressions.
+
+Resize checks cover repeated wide/narrow transitions with the sidebar enabled,
+menus and all three sidebars, numerical input including sidebar switches while a draft is open,
+Chinese tabs and same-size resize events.
+The `cells` check discards the terminal observer's previous screen on each
+resize, modelling clients that erase/reflow cells. It requires the TUI to
+repaint tabs, device names, peak meters, channel labels, borders and status;
+an observer that preserves old cells would miss this regression. All modes
+verify that existing graph node, port and link IDs survive cleanup.
+
+`board_parameter_ux.py` also starts a native stream while the TUI is already
+running. Its clock fixture waits for both FL/FR ports before connecting. The
+stream can initially publish zero channels, then negotiate stereo Format;
+deferred volume callbacks must synchronize the UI layout before writing channel
+values, and fresh CLI volume requests must await usable stream channels. This
+guards the startup crash and transient "target has no volume channels" failure.
+
+## Recording library and multitrack playback
+
+`board_playback.py` uses its own `/tmp/board/playback-test` config/state and
+`pipemixer.board-test.playback-output` virtual sink. It does not play into physical
+outputs or modify existing recordings. Upload `audio-probe` and the Python test
+helpers, then run stages sequentially against the candidate binary:
+
+```sh
+python3 /tmp/board/board_playback.py --stage library
+python3 /tmp/board/board_playback.py --stage playback
+python3 /tmp/board/board_playback.py --stage transport
+python3 /tmp/board/board_playback.py --stage ui
+python3 /tmp/board/board_playback.py --stage roundtrip
+PIPEMIXER_PLAYBACK_RECORDS=/root/.local/share/pipemixer-tests/playback-results \
+  python3 /tmp/board/board_playback.py --stage resources
+```
+
+Stages cover offline listing/details, Unicode, unfinished/corrupt metadata,
+real PCM from two tracks, WAV-part continuity, output/singleton guards, pause,
+fractional seek, single-frame and cross-part short loops, independent mute, EOF/replay, repeated
+transport operations, and missing files at later positions. UI assertions use
+actual terminal cells for output selection, asynchronous commands, input with
+F1/F4 sidebars, remapped toggle/enable/disable mute keys, Chinese, 1×1–150-column resizing and background/reopen
+control. Roundtrip records two live sources with one-second parts, exports the
+cache, removes the original sources, then validates the mixed playback PCM.
+Resources loops eight tracks for 60 seconds, checks stable RSS and no new
+underruns/clipping, and optionally preserves raw status samples in the specified
+evidence directory. This tmpfs run does not establish slow external-media read
+performance or shared hardware clocks. Also run `board_capture_control.py` and
+`board_usability.py --stage status` for the shared recording menu/status paths.
+
+The native session reader test validates metadata arithmetic/overflow,
+truncated JSON, track/part bounds, WAV sizes and symlink rejection:
+
+```sh
+SDK_SYSROOT=/home/kinho/Lyra-sdk/buildroot/output/rockchip_rk3506_luckfox/host/arm-buildroot-linux-gnueabihf/sysroot
+cc -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc \
+  -I"$SDK_SYSROOT/usr/include/spa-0.2" $(pkg-config --cflags ncursesw) \
+  tests/recording_session_test.c src/recording-session.c src/utils.c \
+  src/xmalloc.c src/log.c -o /tmp/pipemixer-recording-session-test \
+  $(pkg-config --libs ncursesw)
+ASAN_OPTIONS=detect_leaks=0 /tmp/pipemixer-recording-session-test
+```
+
+## Loudness, true peak, spectrum and maintenance
+
+Run stages sequentially with the candidate and audio probe in `/tmp/board`:
+
+```sh
+export PIPEMIXER_BINARY=/tmp/board/pipemixer
+python3 /tmp/board/board_analysis.py --stage meters
+python3 /tmp/board/board_analysis.py --stage ui
+python3 /tmp/board/board_analysis.py --stage resources
+python3 /tmp/board/board_analysis.py --stage spectrum-resources
+python3 /tmp/board/board_maintenance.py --stage export
+python3 /tmp/board/board_maintenance.py --stage import
+python3 /tmp/board/board_maintenance.py --stage rollback
+python3 /tmp/board/board_maintenance.py --stage engines
+python3 /tmp/board/board_maintenance.py --stage aliases
+python3 /tmp/board/board_maintenance.py --stage diagnostics
+python3 /tmp/board/board_maintenance.py --stage ui
+```
+
+Analysis tests use owned virtual sinks and verify actual -23 LUFS M/S/I,
+intersample peaks including +3 dBTP without sample clipping, optional spectrum,
+ordinary-meter isolation, pause/continue/reset, Chinese and resize recovery.
+The two 60-second resource stages must run alone. Set
+`PIPEMIXER_ANALYSIS_RECORDS` to retain their CPU/RSS JSON samples.
+
+Maintenance uses independent config/state directories and versioned standard
+tar packages. It checks Unicode/binary configuration, all managed schemas and
+cross-configuration monitor/rule name conflicts, read-only change previews,
+stale config/package rejection, type/path/link/checksum rejection, complete
+pre-import backups, no-op imports and stable writer exclusion. Running-engine
+tests use no monitor definitions and create no audio nodes. The alias stage
+removes the last rules directory through an aliased XDG parent and verifies
+that routing/automation IPC remains reachable. Support packages tolerate
+missing servers and locked config and omit recordings/process environments.
+TUI checks one-click actions, explicit import confirmation, language/help/details,
+1x1 recovery and completion before exit.
+
+The rollback stage needs the **test-only** preload library:
+
+```sh
+# Use the target compiler when running on the board.
+cc -O2 -shared -fPIC tests/maintenance_fault.c -ldl -o /tmp/board/maintenance-fault.so
+```
+
+It injects backup-rename and post-exchange parent-fsync failures, verifying
+that the original configuration returns. Production code has no fault switch.
+
+Native ASan/UBSan tests use the SDK headers without a running audio server:
+
+```sh
+SDK_SYSROOT=/home/kinho/Lyra-sdk/buildroot/output/rockchip_rk3506_luckfox/host/arm-buildroot-linux-gnueabihf/sysroot
+cc -g -O2 -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc \
+  -I"$SDK_SYSROOT/usr/include/spa-0.2" tests/analysis_test.c src/analysis.c \
+  -lm -o /tmp/pipemixer-analysis-test
+ASAN_OPTIONS=detect_leaks=0 /tmp/pipemixer-analysis-test
+cc -g -O2 -fsanitize=address,undefined -fno-omit-frame-pointer \
+  -DANALYSIS_MAX_SECONDS=5 -Isrc -I"$SDK_SYSROOT/usr/include/spa-0.2" \
+  tests/analysis_limit_test.c src/analysis.c -lm -o /tmp/pipemixer-analysis-limit-test
+ASAN_OPTIONS=detect_leaks=0 /tmp/pipemixer-analysis-limit-test
+cc -g -O1 -ffunction-sections -fdata-sections -fsanitize=address,undefined \
+  -fno-omit-frame-pointer -Isrc -I"$SDK_SYSROOT/usr/include/pipewire-0.3" \
+  -I"$SDK_SYSROOT/usr/include/spa-0.2" tests/support_archive_test.c \
+  src/support-archive.c src/sha256.c src/automation-config.c src/utils.c \
+  src/xmalloc.c src/log.c -Wl,--gc-sections -lm -o /tmp/pipemixer-archive-test
+ASAN_OPTIONS=detect_leaks=0 /tmp/pipemixer-archive-test
+```
+
+The core tests synthesize EBU-described calibration/gating/window/true-peak
+cases, including surround gains/LFE exclusion, anti-phase spectrum and extreme
+finite/nonfinite input. The shortened-limit test exercises storage/time cap and
+reset without asserting 24-hour runtime resource validation. Archive tests cover
+NIST SHA-256 vectors and private bounded tar round-trips. Full official EBU
+test-file/certification coverage and 24-hour board resource use remain untested.

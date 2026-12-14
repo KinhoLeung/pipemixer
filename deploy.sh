@@ -119,5 +119,7 @@ echo "Uploaded to $BOARD_USER@$BOARD_HOST:/tmp/board/$REMOTE_NAME"
 # 持久安装路径为 /usr/local/bin/pipemixer；本脚本默认只更新 /tmp/board 的测试版本。
 # 部署后在电脑终端停止旧的同名工具并通过 SSH TTY 启动 PipeMixer：
 #   XDG_RUNTIME_DIR=/run/user/0 /tmp/board/pipemixer
+#   ssh -t root@192.168.123.100 'XDG_RUNTIME_DIR=/run/user/0 /tmp/board/pipemixer'
+#   XDG_RUNTIME_DIR=/run/user/0 /usr/local/bin/pipemixer
 # 在 TUI 会话中按 Ctrl+C 停止 PipeMixer；PipeWire 和 WirePlumber 保持运行。
 # 按 b 管理总线/独立发送，按 e 管理效果。后台音频路径会继续运行，需用菜单或 CLI 删除。

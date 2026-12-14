@@ -159,8 +159,10 @@ def main():
             ui.resize(*dimensions)
             ui.send(b's')
             # Menu frame must survive wide text clipping on the top border.
-            assert ui.screen.cells[2][1] == '┌', ui.screen.text
-            assert ui.screen.cells[2][dimensions[1] - 2] == '┐', ui.screen.text
+            header = next(row for row in ui.screen.cells if '场景' in ''.join(row))
+            label = header.index('场')
+            assert header[label - 1] == '┌', ui.screen.text
+            assert '┐' in header[label:], ui.screen.text
             ui.send(b'\x1b')
         close(ui); ui = None
         print('PASS Chinese panels, mouse tab geometry, search, scenes, F2 and narrow terminal borders', flush=True)
@@ -237,7 +239,9 @@ def main():
         ui = ViewTui(); ui.send(b'5b')
         row = next(i for i, line in enumerate(ui.screen.text.splitlines())
                    if DELETED in line and '删除' in line)
-        ui.send(b'g' + b'j' * (row - 3) + b'\n')
+        first_row = next(i for i, line in enumerate(ui.screen.text.splitlines())
+                         if '创建立体声总线' in line)
+        ui.send(b'g' + b'j' * (row - first_row) + b'\n')
         graph.wait_for(lambda: not any(n['group'] == DELETED for n in graph.query()['nodes']))
         close(ui); ui = None
         print('PASS managed bus deletion uses the original kind identifier in the Chinese menu', flush=True)

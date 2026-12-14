@@ -1,40 +1,284 @@
 # pipemixer
 
-[中文总体说明](README.zh-CN.md)
+[中文说明](README.zh-CN.md) · [Automation guide (Chinese)](docs/AUTOMATION.md) · [Tests](tests/README.md)
 
-This is a TUI volume control application for [pipewire] built with [ncurses].
-Heavily inspired by [pulsemixer] and [pwvucontrol].
+pipemixer is a terminal audio management tool for [PipeWire][pipewire], built
+with [ncurses]. It combines per-channel volume and device controls with a live
+routing matrix, virtual buses and sends, independent monitoring, editable
+effect chains, scene recovery, multitrack recording/playback and MIDI/OSC automation.
+Inspired by [pulsemixer] and [pwvucontrol].
 
 ![Screenshot](assets/screenshot.png)
 
-The channel rows show a live peak meter in dBFS beside the volume setting.
-Meters monitor only the selected tab and decay after playback stops.
+## Feature overview
+
+| Feature | Current support |
+| --- | --- |
+| Volume and devices | Per-channel volume, mute, default input/output, stream destinations, card profiles and device routes |
+| Scenes and recovery | Save/load paths and parameters, startup reconstruction, recovery of returning devices and applications |
+| Automatic routing | Exact/glob matching, channel pairing, exclusive priorities, fallback devices and delayed failback |
+| Routing matrix | Live links, node/type grouping, folding, filters, search and batch connect/disconnect |
+| Mixing and monitoring | Stereo buses, independent sends, separate monitor mixes, multiple Solo sources and listening-source selection |
+| Effect chains | Up to 16 processors, add/remove/reorder, live parameters, per-stage and whole-chain bypass |
+| Diagnostics | LUFS M/S/I, 4x true peaks, optional spectrum, sample peak/RMS, CPU/RAM, PipeWire timing and xrun events |
+| Configuration and maintenance | Whole-config export/import, validated previews, automatic backups/rollback and diagnostic packages |
+| History and recording | Rolling cache, WAV export, segmented recording, session browser, synchronized multitrack playback, seek/loop/mute |
+| Automation and external control | Fades, combined conditions, hysteresis/cooldown/priorities, action sequences, MIDI 1.0 RawMIDI and OSC UDP |
+| Terminal interface | English/Chinese, contextual help, recording/engine status, mouse controls and resizing |
+| CLI and scripts | Noninteractive queries and controls, JSON output, stable selectors and explicit timeouts |
+
+Start with [Quick start](#quick-start), [Default shortcuts](#default-shortcuts)
+and [Help and status](#help-status-and-terminal-layout). See
+[Routing](#routing-matrix-and-batch-operations), [Effects](#editable-effect-chains),
+[Scenes](#scenes), [Recording](#diagnostics-audio-history-and-multitrack-recording), [Playback](#recorded-sessions-and-multitrack-playback)
+and [Automation](#advanced-automation-and-midiosc) for workflows, or
+[Building and deployment](#building-and-deployment) to install the program.
+
+## Quick start
+
+With pipemixer installed and a PipeWire session running:
+
+```sh
+pipemixer
+```
+
+For a local build, run `./build/pipemixer`; see [Building](#building-and-deployment)
+for dependencies and commands. A session manager such as WirePlumber is needed
+for stream destinations and managed sends/effects. The Luckfox service scripts
+can start and supervise both PipeWire and WirePlumber.
+
+To open an installed TUI on a board over SSH (replace the example address):
+
+```sh
+ssh -t root@192.168.123.100 pipemixer
+```
+
+The installed board launcher finds an existing `/run/user/UID` session when
+`XDG_RUNTIME_DIR` is unset. When calling the binary directly in the board's
+root audio session, use `XDG_RUNTIME_DIR=/run/user/0 /usr/local/bin/pipemixer`.
+
+The default tabs are Playback, Recording, Output devices, Input devices and
+Cards. Playback/Recording show application streams; device tabs include
+hardware and virtual nodes. Channel rows show a live peak meter in dBFS beside
+the volume setting. Meters monitor only the selected tab and decay after
+playback stops. Press `F1` or `?` for help, `F2` to switch language, and `q` to quit.
+
+Inspect the actual names before creating connections or writing scripts:
+
+```sh
+pipemixer list nodes
+pipemixer list ports
+pipemixer --json list graph
+```
+
+Examples use placeholder node/port names; replace them with values from these
+queries. Create any referenced buses or effects before using them as targets.
+
+## Interface language
 
 The TUI supports English and Simplified Chinese, including the routing matrix,
 scenes, monitors, effects, diagnostics, recording and automation panels. Press
-`F2` to switch languages for the current session. This closes an open menu;
-matrix filters/folds and running audio, fades and recordings continue.
+`F2` to switch languages for the current session. Scene previews and object-label
+text drafts reflow in the new language; other open menus close and can be reopened.
+Matrix filters/folds and running audio, scene operations, fades and recordings continue.
 
 Use `PIPEMIXER_LANGUAGE=zh_CN pipemixer` for a Chinese session or
 `PIPEMIXER_LANGUAGE=en pipemixer` for English. To persist your preference, set
 `language=zh_CN` or `language=en` in the existing `[main]` section of
-`~/.config/pipemixer/pipemixer.ini`. The default `language=auto` follows
+`$XDG_CONFIG_HOME/pipemixer/pipemixer.ini` (otherwise
+`~/.config/pipemixer/pipemixer.ini`). The default `language=auto` follows
 `LC_ALL`, `LC_MESSAGES`, then `LANG`; Chinese locales select Simplified Chinese.
 The environment override takes precedence over the INI. Chinese requires a
 UTF-8 locale and terminal font; an explicit `LC_ALL=C` keeps English active.
 CLI commands, JSON keys, stable names and parameter identifiers keep their
 original values. Rebind the switch with `toggle-language=f2` under `[binds]`;
-function key names `f1` through `f12` are supported.
+function key names `f1` through `f12` are supported. `zh-CN` and `zh` are also
+accepted for Chinese. Switching with `F2` does not write the INI preference.
+
+## Help, status and terminal layout
+
+Press `F1` or `?` to toggle the help sidebar for the current page. It includes the current
+menu instructions, full selected-item text and the effective main-view
+keybindings, including user overrides. Help follows the underlying menu and
+selection while its normal controls remain available; audio, fades and recordings continue.
+Scroll with PageUp/PageDown or the mouse wheel over the panel. Press `F1`/`?` again to close help;
+a question mark remains normal text during matrix search.
+
+To move help to `F3`, add these entries to the existing `[binds]` section:
+
+```ini
+[binds]
+unbind=f1
+unbind=?
+show-help=f3
+```
+
+Defaults are loaded before user bindings, so adding a new key alone keeps the
+original keys. Help and main-view footer hints follow the resulting bindings;
+panel-specific controls are listed on their pages.
+
+The bottom three rows show **operation feedback, persistent status and
+contextual shortcuts**, in that order. Help and language-switch hints appear in the footer,
+leaving the top row for tabs; narrow terminals use a shorter language label.
+Status refreshes about once per second and belongs to
+the current configuration scope:
+
+| Status | Meaning |
+| --- | --- |
+| `REC N MM:SS cache N` | Number of active recording sessions, longest recording duration and history-cache count |
+| `REC off` | No active recording; existing rolling caches can still be running |
+| PLAY | Playback state and elapsed/total time |
+| Monitor | Selected monitor, mix/listen/Solo mode and current source, Solo count and connection state; otherwise monitor count or none |
+| Automation | Running/stopped/unavailable, with the active-fade count when nonzero |
+| Routing | Whether the routing engine is running |
+
+An unresponsive capture worker displays **Recording status unavailable**.
+Use `R`, `M`, `o` or `a` for detailed recording, monitor, automation or routing
+status. Focus uses reverse video and a `>` marker; default devices and muted
+nodes also have explicit text labels, as do Solo sources and bypassed chains.
+Successful notices expire after 2.5 seconds; errors remain until acknowledged.
+`F3` toggles the last 32 notifications in the sidebar. Press Del while it is visible,
+or click its acknowledgement button, to clear the current notice while keeping history.
+Del keeps its normal role in numeric input, routing search or an explicit user binding;
+the button remains available. Long operations show their current step.
+Menu titles contain page names; their controls appear in the footer.
+Long menus show position/total and scroll arrows on the lower border.
+PageUp/PageDown pages the menu when no sidebar is visible; with a visible
+sidebar it scrolls that panel. Explicit user key bindings take precedence.
+`F1`/`?` help, `F3` notification history and `F4` details share the right-hand sidebar,
+which starts closed. The same shortcut closes its panel; another switches content.
+Details follow the
+selected item while normal list selection, volume and mute controls remain available.
+Use PageUp/PageDown or the mouse wheel over the sidebar to read long names and
+metadata. Below 80 columns the sidebar hides temporarily; widening restores its
+panel choice for the current TUI session. Remap the keys with
+`show-help`, `show-notices` and `show-details`.
+The main-view and routing footers advertise these actions with their configured
+keys. Smaller widths use shorter labels and one available key per operation;
+very narrow terminals prioritize help and language. Menus retain their page
+controls first and add history/details hints when space permits. Help lists
+the complete key mappings.
+
+Device actions, monitor controls, device diagnostics, focused effect editors,
+volume/effect fade editors and the source picker used to create audio history
+open beside their originating item, normally below its label. In the routing
+matrix, monitor, diagnostics, fade and source selection panels attach to the
+selected output port or a group identifying one source node. They open upward
+or shorten the scrollable list when necessary, keeping the label visible where
+space permits.
+If the originating object disappears, the panel returns to a centered layout.
+Scenes and global management pages remain centered, as do matrix panels
+without a unique source node. Dialogs fit their content; trailing blank rows cannot
+receive focus. Narrow terminals keep the selected tab visible and
+prioritize the help hint. Help wraps full text by terminal character width,
+including Chinese names. Below **20 columns or 7 rows**, the UI requests a
+resize and blocks audio edits. Language/help/exit keys remain handled and
+background audio continues; enlarging the window restores the view.
+
+## Object display names and notes
+
+Scenes, buses and automatic routing rules have independent UTF-8 display names
+and single-line notes. Select an object in `s`, `b` or the main-view `a` menu and
+press `F5` for its display name or `F6` for its note. These keys also apply to a
+focused bus in the mixer or matrix source. Menus keep the internal ID beside the
+display name. Bus names appear in device/target lists and the matrix; matrix
+search matches the original ID, display name and bus note. Rule hints and scene
+preview warnings use the display name without changing routing definitions.
+
+Enter saves, Escape cancels, Left/Right moves the cursor, Home/End or Ctrl+A/E
+goes to the first/last character, Backspace/Del deletes and Ctrl+U clears. Empty
+text clears the field. Names accept up to 256 UTF-8 bytes and notes up to 1024;
+newlines and control characters are rejected. Printable tool shortcuts become
+ordinary text while editing. `F1` help follows the editor and effective bindings;
+language switching and resizing retain the draft. Remap these actions with
+`edit-display-name` and `edit-note` in `[binds]`.
+The original text is prefilled and replaced on the first typed character;
+move the cursor first to edit part of it instead.
+
+Offline CLI commands use `scene`, `bus` or `rule` and the original ID:
+
+```sh
+pipemixer set-display-name scene scene1 'Meeting'
+pipemixer set-note scene scene1 'USB output with microphone backup'
+pipemixer set-display-name bus bus1 'Voice mix'
+pipemixer set-display-name rule route1 'Microphone routing'
+pipemixer --json get-object-info scene scene1
+pipemixer set-note bus bus1 ''
+```
+
+Labels live in separate mode-0600 files under the configuration directory's
+`labels/`; include this directory when migrating or backing up display metadata.
+Audio scene JSON does not embed labels. Deleting a scene/rule clears its labels.
+Removing a bus retains its labels for recreation with the same ID; automatic
+TUI bus creation skips IDs with retained display metadata.
+
+## Default shortcuts
+
+Keys are case-sensitive. These are the defaults from
+[the example configuration](assets/pipemixer.ini); some panels give the same
+key a different action. Help shows your configured main-view bindings.
+
+| Context | Key | Action |
+| --- | --- | --- |
+| Main view | `j/k` or Up/Down | Move focus |
+| Main view | `h/l` or Left/Right | Decrease/increase volume |
+| Main view | `m` | Toggle mute |
+| Main view | `Space` | Toggle channel linking |
+| Main view | `Tab` / `Shift+Tab`, or `t/T` | Next/previous tab |
+| Main view | `1`–`5` | Select tab directly |
+| Main view | `g/G` | First/last item |
+| Main view | `c` | Select a playback/recording stream's destination |
+| Main view | `p` / `P` | Select device route / card profile |
+| Main view | `D` | Make the selected input/output device the default |
+| Main view | `r` | Open routing matrix |
+| Main view | `b` / `e` | Manage buses/sends / effects |
+| Main view | `s` / `a` | Manage scenes / automatic routing rules |
+| Main view/matrix | `M` | Manage independent monitors |
+| Main view/matrix | `S` / `L` / `U` | Solo source / listen to source / clear all Solo |
+| Main view/matrix | `i` / `R` / `o` | Diagnostics / recording and playback / automation |
+| Main view/matrix | `O` | Configuration export/import and diagnostic packages |
+| Menus | `Enter` / `Esc` | Confirm / return or cancel |
+| All pages | `F1` / `?` | Toggle contextual help sidebar |
+| All pages | `F3` / `F4` | Toggle notification history / details sidebar |
+| Scenes/buses/rules | `F5` / `F6` | Edit selected object's display name / note |
+| All pages | `F2` | Switch English/Chinese for this session |
+| Main view | `q` | Quit TUI |
+
+Mouse controls are enabled by default. Click a tab to switch views or a row to
+focus it. Click a stream title to choose its device, a device port or card
+profile row to open its menu, the volume bar to set volume, or the volume
+number to toggle mute. Click a menu choice to select it; confirm or double-click to apply it.
+Right-click or click outside to cancel.
+The wheel scrolls lists or menu choices. Right-click a stream to choose its
+device or an output/input device to make it the default. Middle-click a node
+to toggle mute. Set `mouse=false` under `[main]` to disable mouse capture.
 
 On a playback or recording stream, press `c` to choose an output or input device.
 Choose `Follow default` to let PipeWire use the system default again.
-The device port menu remains on `p`.
+The device port menu remains on `p`. The CLI equivalent for following the
+default again is `pipemixer set-target STREAM default`.
+
+## Routing matrix and batch operations
 
 Press `r` to open the live audio routing matrix. Rows are output ports; columns
-are input port IDs. Move with arrows or `hjkl`, and use Enter/Space or click a
-cell to connect or disconnect that pair. The selected endpoints are shown below
-the matrix. `+` means connected, `.` disconnected, `~` negotiating, and `!` an
-error. Press `r` or Escape to return. The matrix scrolls in both directions and
+show device abbreviations and channels. Move with arrows or `hjkl`, and use
+Enter/Space or double-click to connect or disconnect; single clicks select.
+Labels prefer hardware models and friendly names, preserve channel suffixes,
+and use `M/` for device monitor ports. Duplicate or identically shortened labels
+include port IDs; duplicate node group labels include node IDs. Group counts stay
+at the front, and search also matches the displayed friendly name. Column widths
+adapt to the terminal and sidebar; narrower layouts show fewer columns and scroll
+horizontally with the selected target.
+
+A horizontal divider below the column headers crosses the vertical source-name
+divider, separating the headers from the connection cells.
+The selected row and column use reverse video with a bracketed intersection such
+as `[+]` or `[.]`. Colors distinguish connected, negotiating and failed links.
+The heading shows source/target positions and totals. A fixed source → target line
+reserves space for its state badge; endpoint lines keep port IDs and connection
+counts visible. `F4` toggles a sidebar with full node and port names.
+`+` means connected, `.` disconnected, `~` negotiating, and `!` an error.
+Press `r` or Escape to return. The matrix scrolls in both directions and
 updates when nodes or links appear/disappear. New connections that would form a
 feedback loop are rejected. Connections persist after pipemixer exits, until
 removed or an endpoint disappears; WirePlumber may also change connections.
@@ -59,6 +303,8 @@ marks; applying a different search or type filter clears them. Missing/replaced
 ports lose their marks. Shift-click a row/column header to mark it; `?` shows
 the matrix controls.
 
+### Independent listening controls
+
 Press `M` to create/select an independent monitor, edit its normal mix and Solo
 sources, choose a listening source, or enable/delete it. From the matrix,
 select a source output and headphone/monitor destination first; creation uses
@@ -69,8 +315,10 @@ monitor, `S` toggles Solo for the focused source (matrix output or mixer node),
 `L` listens to that source, and `U` clears all Solo. Multiple Solo sources mix
 together. Clearing Solo restores the previous listening source or normal mix.
 Changes to the listening source while Solo is active take effect after clearing
-Solo. In source lists, Enter toggles membership, `g/G` selects first/last, and
-Escape closes the list. The matrix and monitor menu show live mode/status.
+Solo. In source lists, Enter/Space toggles membership, `g/G` selects first/last,
+and Escape closes the list. The matrix and monitor menu show live mode/status.
+
+### Saving automatic routing rules
 
 In the routing matrix, press `a` to save the selected output/input pair as an
 automatic routing rule (`route1`, `route2`, ...). From the mixer, `a` opens
@@ -82,24 +330,66 @@ two nodes as one batch rule. In the rule menu, `h/l` or Left/Right changes the
 selected rule's priority by 10. Counts, priority, group and fallback status
 are shown in the menu.
 
+## Audio objects, buses and sends
+
+Nodes represent devices, application streams and managed paths; ports carry
+individual audio channels, and links connect output ports to input ports.
+Object IDs change when endpoints are recreated. Persistent scenes, routing
+rules and monitor definitions use stable names.
+
+| Object | Role | Node names |
+| --- | --- | --- |
+| Bus | Mix multiple sources | `pipemixer.bus.NAME.input` / `.output` |
+| Send | Copy a source with independent volume/mute | `pipemixer.send.NAME.output` |
+| Effect | Process incoming audio | `pipemixer.effect.NAME.input` / `.output` |
+| Monitor | Separate listening mix and output | `pipemixer.monitor.NAME.input` / `.output` |
+
+Bus/effect `.input` nodes appear as virtual output devices (sinks), and `.output`
+nodes as virtual inputs (sources). Join them to applications or hardware using
+stream destinations, sends or the routing matrix.
+
 Press `b` to create a stereo virtual bus, create an independent send from the
 focused audio node, or delete a managed bus/send/effect. A bus has a virtual
 output device for mixing applications and a virtual microphone carrying the
 mix. Each send copies audio to another device or bus and has its own output
 volume and mute controls. These paths use PipeWire's loopback module.
 
+Wait for the creation notice to confirm success. Completed paths run in
+detached audio workers and survive closing the TUI or CLI. They last for the
+current PipeWire session. The optional board startup service recreates paths
+from the selected scene after PipeWire restarts. Delete paths through `b` or
+the matching CLI command. Worker errors are logged to
+`$XDG_RUNTIME_DIR/pipemixer-KIND-NAME.log`. Buses and effects have no automatic
+physical-device connections. Creating sends and effects requires a running
+session manager such as WirePlumber. See [CLI managed-path controls](#managed-paths-and-effect-controls)
+for command examples and name limits.
+
+## Editable effect chains
+
 Press `e` to create an equalizer, a voice preset or an empty chain. On an
 effect's input/output device, `e` opens its ordered processor list. Use `j/k`
 to select and Enter to edit that processor's parameters. Press `a` to add,
 `d` to remove (with a confirmation menu), `K/J` to move up/down, Space to
 bypass one processor, and `B` to bypass the whole chain. In the parameter
-page, `h/l` or Left/Right adjust, Enter resets, and Esc returns to the chain.
+page, `h/l` or Left/Right adjust, Enter opens numerical input, Backspace resets,
+and Esc returns to the chain. Comma/period adjust by ten ordinary steps;
+`[`/`]` adjust by one tenth. The input shows units and limits, replaces the
+initial value on first typing, supports Ctrl+U and cursor arrows, and rejects
+nonfinite, out-of-range and fractional integer values. Confirm applies; Escape
+cancels. A removed or recreated object cannot receive a stale edit. Fade goals
+and durations use the same controls; select **Run fade** to execute afterward.
+The `parameter-decrease-coarse`, `parameter-increase-coarse`,
+`parameter-decrease-fine`, `parameter-increase-fine` and `parameter-reset`
+bindings can be changed. Ordinary steps follow `volume-down` / `volume-up`,
+and help/footer instructions reflect the effective bindings.
 Chains support up to 16 processors, including shelf/parametric EQ, high/low
 pass filters, gain, a noise gate, a compressor and a peak limiter.
 Custom graphs keep their parameter editor.
 Adding, removing or moving a processor briefly interrupts that chain while its
 nodes are rebuilt; current connections, channel gains, mute and dependent Sends
-are restored. Parameter edits and bypass on edited chains use live controls.
+are restored. The selected row and menu position survive the rebuild; temporary
+validation nodes stay out of the device lists. Parameter edits and bypass on
+edited chains use live controls.
 The first per-processor bypass on an unedited preset also rebuilds it as an
 editable chain.
 Scenes retain processor order, parameters and individual bypass states.
@@ -107,51 +397,111 @@ Effects use PipeWire's filter-chain module and can
 also be loaded from a custom configuration through the CLI. Route audio into
 the effect's virtual output device and take the processed signal from its
 virtual microphone; use sends or the routing matrix to join chains.
+See [CLI effect controls](#managed-paths-and-effect-controls) for processor IDs,
+parameter units, dynamics controls and custom configuration examples.
+
+## Scenes
 
 Press `s` to save the current setup as a new scene, load a saved scene, delete
-one, or select the scene to restore on startup. The menu header shows the
-startup selection, and its last item disables restoration. TUI saves use the
+one, select the scene to restore on startup, or restore the last pre-load
+snapshot. The details area shows the startup selection. TUI saves use the
 first available name (`scene1`, `scene2`, ...); the CLI
 accepts a name of your choice. Scenes include buses, sends, effect definitions
 (including custom graphs), DSP parameters and bypass, per-channel volumes,
 mute, stream destinations, defaults, and audio connections. They use exact
 node/port names instead of session IDs.
+Selecting Load opens a scrollable preview with connections, path definitions,
+hardware modes, levels, mute, defaults and effect parameter changes. Choose
+Apply scene to execute, Esc to return, r to refresh, or F4 for full details.
+Changes to audio state, object generations, routing rules or the scene file
+require reviewing a refreshed preview before applying again. Missing required
+nodes/ports, conflicts and invalid parameters block Apply.
 
-Wait for the creation notice to confirm success. Completed paths run in
-detached audio workers and survive closing the TUI or CLI. They last for the
-current PipeWire session. The optional board startup
-service recreates paths from the selected scene after PipeWire restarts.
-Delete paths through `b` or the matching CLI command. Worker errors are
-logged to `$XDG_RUNTIME_DIR/pipemixer-KIND-NAME.log`. Buses and effects have no
-automatic physical-device connections. Creating sends and effects requires a running
-session manager such as WirePlumber.
+See [Scene files and loading](#scene-files-and-loading) for validation and
+load behavior, and [Startup restoration](#startup-restoration-on-the-luckfox-board)
+for returning-device recovery and the board supervisor. Scenes retain path
+state; automatic routing rules and monitor policies persist separately and
+continue to select connections, fallback targets and Solo after a load.
 
-Mouse controls are enabled by default. Click a tab to switch views or a row to
-focus it. Click a stream title to choose its device, a device port or card
-profile row to open its menu, the volume bar to set volume, or the volume
-number to toggle mute. Click a menu choice to apply it; click outside to cancel.
-The wheel scrolls lists or menu choices. Right-click a stream to choose its
-device or an output/input device to make it the default. Middle-click a node
-to toggle mute. Set `mouse=false` under `[main]` to disable mouse capture.
+## Building and deployment
 
-## Building
-```
+### Native build
+
+Requires a C toolchain, Meson/Ninja, pkg-config, awk and the development
+libraries `libpipewire-0.3`, `ncursesw` and `inih`:
+
+```sh
 git clone https://github.com/heather7283/pipemixer
 cd pipemixer
 meson setup build
 meson compile -C build
+./build/pipemixer
 ```
 
-## Running
+To install (with write access to the selected prefix):
+
+```sh
+meson install -C build
 ```
+
+Meson builds and installs both `pipemixer` and `pipemixer-dynamics.so`.
+The compressor and limiter require this companion plugin; keep it beside a
+standalone binary or install it in the PipeMixer library directory.
+
+### RK3506 / Luckfox cross-build
+
+`build.sh` uses the Luckfox Buildroot SDK, with
+`SDK_ROOT=/home/kinho/Lyra-sdk` and output `rockchip_rk3506_luckfox` by default.
+The SDK must already contain the target toolchain and staged dependencies;
+the host also needs `rsync`.
+
+```sh
+./build.sh
+# For an SDK installed elsewhere:
+SDK_ROOT=/path/to/Lyra-sdk JOBS=4 ./build.sh
+```
+
+Artifacts are `.cache/build-rk3506/build/pipemixer` and
+`.cache/build-rk3506/build/pipemixer-dynamics.so`. Use
+`BUILDROOT_OUTPUT` or `BUILDROOT_HOST_DIR` for a different SDK output layout,
+and `PIPEMIXER_BUILD_ROOT` to change the build directory.
+
+### Temporary upload and persistent installation
+
+`deploy.sh` uploads both artifacts to `/tmp/board/` for testing. It needs
+`sftp` and `expect`; `BOARD_HOST`, `BOARD_USER` and `BOARD_PASSWORD` override the
+board connection settings. `/tmp` is cleared on reboot. Uploading a candidate
+does not update the installed binary or services:
+
+```sh
+./deploy.sh
+# For a different board:
+BOARD_HOST=192.168.123.101 BOARD_USER=root ./deploy.sh
+```
+
+For a persistent installation, upload the supporting directories as well,
+then run the installer on the board:
+
+```sh
+scp -r scripts assets docs root@192.168.123.100:/tmp/board/
+ssh root@192.168.123.100 \
+  'sh /tmp/board/scripts/install-board-startup /tmp/board/pipemixer'
+```
+
+See [Startup restoration](#startup-restoration-on-the-luckfox-board) for
+installed paths, scene selection and service behavior.
+
+### Help and debug logs
+
+```sh
 pipemixer -h
 ```
 To debug:
-```
+```sh
 pipemixer -l trace -L 4 4>pipemixer.log
 ```
 With valgrind:
-```
+```sh
 valgrind --leak-check=full --show-leak-kinds=all --track-fds=yes --log-fd=5 -- pipemixer -l trace -L 4 4>pipemixer.log 5>valgrind.log
 ```
 
@@ -210,9 +560,25 @@ pipemixer list-profiles id:25
 pipemixer set-profile id:25 2
 ```
 
-Targets are exact `node.name` or `device.name` values, `id:N`, or `serial:N` for nodes. For `set-target`, STREAM must be a playback or recording node, and DESTINATION must be a sink or source node of the corresponding kind. `list` shows the names and IDs to use. Volume is a percentage from 0 to 150; the optional channel uses names such as `FL` and `FR`. Query commands print text by default and accept `--json`. Mutation commands print nothing on success and wait for PipeWire to report the requested state. `--timeout MS` changes the default 5000 ms deadline.
+### Selectors, output and timeouts
+
+Targets are exact `node.name` or `device.name` values, `id:N`, or `serial:N` for
+nodes. For `set-target`, STREAM must be a playback or recording node, and
+DESTINATION must be a sink or source of the corresponding kind. `list` shows
+the names and IDs to use. Volume is a percentage from 0 to 150; the optional
+channel uses names such as `FL` and `FR`. Queries print text by default, with
+`--json` available for supported queries. Ordinary mutations print nothing on
+success and wait for PipeWire to report the requested state.
+
+`--timeout MS` accepts 1–600000 ms; most commands default to 5000 ms. Scene
+loads/restoration, effect-stage edits and history export/record/stop commands
+default to 30000 ms. Diagnostics and meters allow their sampling duration plus
+5000 ms. Put global options before the command, for example
+`pipemixer --timeout 10000 set-volume NODE_NAME 55 FL`.
 
 Exit status is 0 on success, 1 on a PipeWire error or timeout, 2 for invalid arguments, and 3 when the target, destination, channel, route, or profile is unavailable. CLI commands do not require a config file unless one is given with `--config`.
+
+### Graph queries and links
 
 `list ports` and `list links` describe the actual audio graph, including monitor
 ports and filter nodes. `list graph` returns nodes, ports, and links together;
@@ -223,6 +589,8 @@ for the current PipeWire session.
 from `list ports`. The first port must be an audio output and the second an
 audio input. Both commands are idempotent and wait for PipeWire to report the
 result. MIDI and video connections are not supported.
+
+### Managed paths and effect controls
 
 Managed names contain 1–48 ASCII letters, digits, hyphens or underscores.
 `create-bus NAME` exports `pipemixer.bus.NAME.input` (sink) and
@@ -289,6 +657,8 @@ are limited to 1 MiB and any referenced plugins must be available on the
 machine running pipemixer. For custom controls, reset uses the plugin's default.
 The board integration suite and PCM probe are documented in [tests](tests/README.md).
 
+### Scene files and loading
+
 Scene files are versioned JSON in `$XDG_CONFIG_HOME/pipemixer/scenes/NAME.json`,
 or `$HOME/.config/pipemixer/scenes/NAME.json` when `XDG_CONFIG_HOME` is unset.
 Saving the same name replaces the file atomically. Files use mode 0600 and new
@@ -311,11 +681,28 @@ scene again to include its current hardware Profile/Route. Loading has a default
 New snapshots retain automatic link ownership, so restored rule connections
 can still be removed on disable or target switching. Older snapshots without
 ownership fields restore their connections as manual links.
-If a runtime failure occurs, newly created paths are removed; changes already
-applied to existing paths may require reloading the scene after fixing the
-reported problem.
+Before changing audio, loading atomically writes the full current state to
+`$XDG_CONFIG_HOME/pipemixer/scene-backup.json` (mode 0600, outside the scene list).
+Runtime errors, timeout, cancellation and graceful exit remove newly created
+paths and restore the previous hardware modes/routes, paths, parameters,
+configured/effective defaults and connections. Routing pauses while the scene
+lock is held. Recovery waits up to 30 seconds; absent external endpoints are
+reported while independent paths continue restoring. The backup remains
+available even after incomplete recovery.
+
+`pipemixer [--json] preview-scene NAME` reads the current state without changing
+audio; exit code 3 means the preview has blocking requirements. Use
+`preview-scene-backup` and `restore-scene-backup`, or Restore setup before last
+load in the TUI, to inspect/restore the snapshot. Snapshot restore also removes
+managed paths added since the snapshot. Each load, including a snapshot
+restore, retains only its own pre-load snapshot. CLI loads, startup restoration
+and automation scene actions execute directly with the same failure recovery.
+Forced termination/power loss cannot finish automatic recovery; reopen the
+tool and restore the retained snapshot with required applications running.
 
 ## Diagnostics, audio history and multitrack recording
+
+### Diagnostics
 
 Press `i` for diagnostics of the focused node (or the selected matrix source).
 Each channel shows sample peak, RMS, a two-second peak hold, overload sample
@@ -323,8 +710,54 @@ counts and nonfinite sample counts. Enter resets the meter counters and recent
 events. The panel also shows process/system CPU, RSS, available RAM and live
 PipeWire quantum/rate, processing and scheduling time, DSP load and xrun counts.
 Unavailable profiler measurements are marked explicitly. The bounded event log
-contains recent graph errors and observed xrun increases. Measurements are sample
-based; integrated LUFS, intersample true peaks and spectral analysis are not included.
+contains recent graph errors and observed xrun increases.
+
+The panel also measures LUFS momentary (400 ms), short-term (3 s), gated
+integrated loudness, and per-channel 4x-oversampled true peaks in dBTP. Space
+pauses/continues integrated measurement; Enter on a normal meter row resets all
+measurements/events. `f` toggles a 2048-point Hann spectrum with 16 bands of
+channel-averaged RMS power. Scroll the list to see further readings; F4 shows
+measurement details. Measurements use a 48 kHz monitoring stream, up to eight
+channels, and a 24-hour integrated-measurement limit. Advanced analysis runs
+only in diagnostics or `analyze`; spectrum starts disabled. Methods reference
+[ITU-R BS.1770-5](https://www.itu.int/rec/R-REC-BS.1770/en) and
+[EBU Tech 3341](https://tech.ebu.ch/publications/tech3341/).
+
+```sh
+pipemixer --json analyze pipemixer.bus.mix.output 5000
+pipemixer --json analyze pipemixer.bus.mix.output 5000 --spectrum
+```
+
+### Configuration export/import and diagnostic packages
+
+Press `O` for **Configuration and maintenance**, also accessible from the last
+diagnostic row. Export and diagnostic actions create a package and report its
+path. Import asks for a package path, validates it and previews added, replaced
+and removed files before confirmation. F3 keeps notifications; F4 shows full paths.
+
+```sh
+pipemixer export-config /mnt/backup/pipemixer-config.tar
+pipemixer --json preview-config-import /mnt/backup/pipemixer-config.tar
+pipemixer import-config /mnt/backup/pipemixer-config.tar --replace
+pipemixer diagnostic-package
+```
+
+Configuration packages include the application configuration tree (INI, scenes,
+startup selection, rules, monitors, labels/notes and automation), excluding locks
+and temporary files. Import validates all managed formats, atomically replaces
+the directory and retains its predecessor in `pipemixer.before-import-*` beside
+it. Post-exchange rename/sync failures restore the original. Import applies
+configuration only; restart the TUI for imported key bindings/layout. Running
+routing/automation engines reload their configuration.
+
+Without a path, outputs use `$XDG_STATE_HOME/pipemixer/backups` or `support`
+(default `~/.local/state`). Diagnostic packages add read-only graph, profiler,
+engine and system reports, plus bounded application log tails. Recordings are
+separate. Packages are standard tar files with SHA-256 manifests and mode 0600.
+See the [analysis/maintenance guide (Chinese)](docs/ANALYSIS-MAINTENANCE.zh-CN.md)
+for bounds, exact measurement semantics and validation scope.
+
+### History and recording
 
 Press `R` to manage audio history and multitrack recording. Choose **Create audio
 history**, toggle sources with Enter/Space, then choose a 10- or 30-second cache.
@@ -389,6 +822,51 @@ track writes 384,000 bytes/s; eight tracks write 3,072,000 bytes/s before metada
 `/tmp` is suitable for tests and consumes RAM on this board. Cache sessions and
 active recording state last for the current audio session; recordings are not
 automatically started after reboot, and completed files remain on disk.
+
+## Recorded sessions and multitrack playback
+
+Press `R` → **Recorded sessions...** to browse durations, track counts and
+complete/unfinished/error states. Change **Directory** to browse other storage;
+refresh to rescan. Open a take, choose its **Output**, then select **Play recording**
+or press Space. Space pauses/resumes, and a finished take can be replayed.
+**Position** accepts a time in seconds, including fractions and seeks while paused.
+Set **Loop start/end**, then enable **Loop** during playback. The interval includes
+the start and excludes the end; seeks must stay inside an enabled loop.
+Select a track and press Enter or your configured mute key (default `m`) to mute
+that track without stopping the others. `F4` shows full paths, sources, gaps and
+playback CPU/RSS/underrun/clipping counters; `F1` shows contextual controls.
+
+```sh
+pipemixer --json list-recordings
+pipemixer --json list-recordings /mnt/recordings
+pipemixer --json recording-info /mnt/recordings/full-take
+pipemixer play-recording /mnt/recordings/full-take OUTPUT_NODE
+pipemixer --json playback-status
+pipemixer pause-playback on
+pipemixer seek-playback 12.5
+pipemixer loop-playback 10 20
+pipemixer mute-playback 2 on
+pipemixer pause-playback off
+pipemixer loop-playback off
+pipemixer stop-playback
+```
+
+Replace `OUTPUT_NODE` with an available sink or bus name from `list nodes`.
+Omitting it uses the current default output. Stop playback before changing its
+output or opening another take. Closing the menu/TUI leaves playback running;
+use **Current playback** to reopen it. The footer displays its state and progress.
+There is one player per config-directory scope; playback is not resumed on reboot.
+Library/info queries work without PipeWire. Playback needs PipeWire and an output,
+but does not need the original recording sources and never modifies the files.
+
+Playback accepts version 1 sessions produced by this tool, including history
+exports and finalized recordings: 1–8 stereo 48 kHz float32 WAV tracks. A single
+timeline mixes all tracks and crosses file-part boundaries. Samples are summed;
+values outside `[-1, 1]` are clamped and counted. A bus output can feed existing
+effect chains. A separate file-reader thread feeds a fixed-size queue, so memory
+does not grow with recording length. Unfinished recordings cannot be played;
+missing/corrupt parts pause with an error. Output loss stops audio without falling
+back to another speaker; stop and choose an available output explicitly.
 
 ## Independent monitors and Solo
 
@@ -527,6 +1005,13 @@ audio servers that it started itself. On other distributions, integrate
 `pipemixer restore-startup` after the existing PipeWire/session-manager
 startup instead of installing this root SysV service.
 
+Check the audio and automation supervisors separately:
+
+```sh
+/etc/init.d/S98pipemixer status
+/etc/init.d/S99pipemixer-automation status
+```
+
 ## Automatic routing and endpoint reconnection
 
 The board audio service runs `pipemixer routing-daemon` after startup scene
@@ -535,6 +1020,8 @@ reloads rule changes once per second, and restarts the engine after an audio
 server restart or engine exit. Run `routing-daemon` in the foreground when
 using an existing PipeWire session on another system. One engine is allowed
 per config directory. The board engine log is `/tmp/pipemixer-routing.log`.
+Saving a routing rule or monitor definition does not start this engine;
+the footer and management menus show whether it is running.
 
 `create-route-rule NAME OUTPUT_PORT INPUT_PORT [OPTIONS]` saves an enabled rule
 using `node.name:port.name` values from `list ports`. Matching defaults to exact,
@@ -641,30 +1128,139 @@ and cooldown, priorities, parallel action sequences, scenes and periodic trigger
 MIDI 1.0 RawMIDI supports CC, notes and program changes; OSC UDP supports direct
 controls and configured rule mappings. Network listening requires configuration.
 
+Fades support `linear` and `smooth` curves, 20–3600000 ms durations and volume
+targets from 0 to 150%. Volume percentages use a cubic scale: 50% represents a
+linear gain of 0.125, and `linear` interpolates actual gain. Volume fades retain
+relative channel levels and the mute state. Manual takeover of the controlled
+parameter or disappearance/replacement of the target stops the fade.
+
 ```sh
 pipemixer fade-volume NODE_NAME 50 1500 smooth
 pipemixer fade-effect-param EFFECT_NAME 'compressor1:Threshold dB' -30 2000
 pipemixer cancel-fade
+pipemixer check-automation /path/to/automation.json
 pipemixer import-automation /path/to/automation.json
 pipemixer start-automation
 pipemixer automation-status
+pipemixer enable-automation voice_duck on
 pipemixer stop-automation
 ```
 
+Rules combine `all`/`any`/`not` conditions for node presence, mute, volume,
+effect parameters, RMS, links, defaults and elapsed time. Actions can change
+volume/parameters, mute, wait, load scenes, enable routing rules and switch
+monitor sources/Solo. Each sequence runs in order; independent sequences can
+run concurrently. In `o`, choose **Edit configuration...** to add/copy/delete rules,
+edit nested condition trees, reorder actions and configure MIDI/OSC mappings.
+Targets can be selected from current nodes, ports, effects, scenes, routing rules
+and monitors or entered manually. Numeric fields provide direct input, units and
+known effect-control bounds. AND/OR changes keep children; ordinary/faded volume
+or parameter conversions keep targets and values. Other type replacements require
+confirmation. New and copied rules start disabled.
+
+Edits remain in a draft until **Save configuration**. Saving validates the complete
+document and rejects outside changes under the same file lock as CLI imports.
+Explicit reload discards the draft after confirmation. F1/F4 provide contextual
+help/full details; F2 and resizing retain drafts. The running engine reloads a
+saved file, resets rule state/queues and cancels rule-owned fades. Saving does not
+start a stopped engine. JSON import/check remains available; replace the example's
+targets/device paths before importing it.
+
+Save the MIDI device settings and start the engine before choosing **MIDI mapping...
+→ Learn MIDI message...**. Operate a knob/key/program control, confirm the detected
+type/channel/number/edge, then save the configuration separately. Learning shares
+the engine's reader and temporarily suppresses MIDI actions in that scope; other
+input types and previously started tasks continue. Cancel, a 15-second deadline,
+disconnection, reload or owner exit releases the session. Concurrent editors cannot
+take it over. Event mappings can remove their optional condition gate; external
+input values require a MIDI/OSC trigger, and otherwise actions require conditions.
+
+RawMIDI handles channel filtering, note press/release, running status and
+device reconnection. OSC supports direct volume/mute/parameter/scene/rule
+controls, configured address mappings, replies and immediate bundles. The
+default bind address is local; configure a reachable address, port and control
+mode for remote use. MIDI requires an actual RawMIDI device path.
+
 Definitions live in `~/.config/pipemixer/automation.json` (or XDG_CONFIG_HOME).
 The board's separate `S99pipemixer-automation` service supervises enabled engines
-after scene restoration. Start/stop preferences persist; transient job progress
-is not replayed. Direct fades stop on manual takeover or a replaced target.
-See the [complete usage guide](docs/AUTOMATION.md) and
+after scene restoration. Start/stop preferences persist; trigger counters reset
+after restart and transient fade/wait/action progress is not replayed.
+Fades share a limit of about 50 control writes per second: a single fade usually
+updates every 20 ms, while eight concurrent fades update about every 160 ms each.
+This is control-parameter automation without per-sample envelopes.
+See the [complete usage guide (Chinese)](docs/AUTOMATION.md) and
 [editable configuration example](assets/automation/example.json).
 MIDI integration has been tested with a virtual character device; attached
 controller hardware is still needed for physical MIDI validation.
 
-## Config
-pipemixer reads its config from `$XDG_CONFIG_HOME/pipemixer/pipemixer.ini`.
-See [example config](assets/pipemixer.ini) and pipemixer.ini(5) for details.
+## Configuration and state lifecycle
+
+The configuration root is `$XDG_CONFIG_HOME/pipemixer`, falling back to
+`~/.config/pipemixer`. The root board services normally use
+`/root/.config/pipemixer`.
+
+| Path relative to the configuration root | Content |
+| --- | --- |
+| `pipemixer.ini` | Language, volume steps/limits, mouse, tab order and bindings |
+| `scenes/NAME.json` | Scene snapshots |
+| `startup-scene` | Selected startup scene or `off` |
+| `rules/NAME.json` | Automatic routing policies |
+| `monitors/NAME.json` | Normal mix, Solo and listening-source definitions |
+| `automation.json` | Automation rules and external control configuration |
+| `automation-enabled` | Persistent engine start/stop preference |
+
+INI defaults load before user settings, so new default bindings are available
+without replacing an existing file. Use `unbind=KEY` to remove a default.
+`--config` selects the INI only; scenes, rules, monitors, caches and automation
+still use the scope determined by `XDG_CONFIG_HOME` or `HOME`. Keep the TUI,
+CLI and background services in the same scope when they should share state.
+
+See [the example INI](assets/pipemixer.ini) and `pipemixer.ini(5)` for options.
+Validate a file without connecting to PipeWire:
+
+```sh
+pipemixer --config /path/to/pipemixer.ini --validate
+```
+
+Persistent scene/routing/monitor/automation files use atomic writes and mode
+0600. Recording output goes to `$XDG_STATE_HOME/pipemixer/recordings` by default,
+with a `~/.local/state` fallback; the CLI accepts other destinations.
+
+| State | After closing the TUI | After audio-session restart or reboot |
+| --- | --- | --- |
+| Buses, sends and effects | Keep running | Recreated by the selected startup scene |
+| Automatic routing rules | Running engine maintains links | Reloaded by the supervised engine |
+| Monitor definitions and modes | Keep running with the routing engine | Reloaded independently; scene parameters require the selected scene |
+| Automation definitions and enable preference | Persist; active jobs continue | Reloaded by the supervisor; counters start again |
+| Fades and action sequences | Continue in the background | Intermediate progress is not resumed |
+| Rolling caches and recordings | Continue in the background | Not started automatically |
+| Completed recording files | Remain on disk | Retained on persistent storage |
+| Multitrack playback | Continues; reopen to manage | Not started automatically |
+
+## Validation and current limits
+
+[Board validation records (Chinese)](tests/BOARD_VALIDATION.md) cover actual
+PipeWire graphs, PCM processing, scenes/reconnection, supervision and reboot
+behavior. [The test guide](tests/README.md) includes `board_i18n.py` and
+`board_usability.py`; the latter checks help, status and layout in separate
+stages, including remapped bindings, continued recording, stalled capture
+workers, mouse geometry, narrow tabs and recovery from tiny windows. Native
+`menu_layout_test.c` and `i18n_test.c` cover CJK clipping, focus, blank rows and
+text/locale handling.
+
+Current limits include stereo float-WAV recording/playback without other formats,
+waveform editing or per-track output assignment, no loudness range (LRA), and a
+limiter without lookahead or true-peak limiting. MIDI 2.0, ALSA Sequencer and SysEx parameter protocols, and
+future OSC timetags/address wildcards are not implemented.
+
+Physical MIDI controllers, physical USB hotplug, route switching across
+multiple hardware interfaces, long recordings to SD/eMMC/USB and the resource
+limit with all features active still need dedicated hardware validation.
+The existing MIDI tests use a PTY character device, and tmpfs recording tests
+do not establish sustained storage write performance or shared hardware clocks.
 
 ## References
+
 - https://docs.pipewire.org
 - https://gitlab.freedesktop.org/pipewire/pipewire/-/blob/master/src/tools
 - https://github.com/saivert/pwvucontrol

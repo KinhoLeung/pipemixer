@@ -99,7 +99,13 @@ void print_help_and_exit(FILE *stream, int exit_status) {
         "    bypass-effect-stage NAME STAGE on|off\n"
         "    save-scene NAME\n"
         "    load-scene NAME\n"
+        "    preview-scene NAME\n"
+        "    preview-scene-backup\n"
+        "    restore-scene-backup\n"
         "    list-scenes\n"
+        "    get-object-info scene|bus|rule NAME\n"
+        "    set-display-name scene|bus|rule NAME TEXT\n"
+        "    set-note scene|bus|rule NAME TEXT\n"
         "    check-scene NAME\n"
         "    delete-scene NAME\n"
         "    set-startup-scene NAME|off\n"
@@ -109,11 +115,20 @@ void print_help_and_exit(FILE *stream, int exit_status) {
         "    clear-recovery\n"
         "    diagnostics [MILLISECONDS]\n"
         "    meter TARGET [MILLISECONDS]\n"
+        "    analyze TARGET [MILLISECONDS] [--spectrum]\n"
+        "    export-config [NEW_TAR] | diagnostic-package [NEW_TAR]\n"
+        "    preview-config-import TAR\n"
+        "    import-config TAR --replace [--expect PREVIEW_TOKEN]\n"
         "    start-history NAME SECONDS NODE...\n"
         "    list-history | history-status NAME | stop-history NAME\n"
         "    export-history NAME NEW_DIRECTORY [SECONDS]\n"
         "    record-history NAME NEW_DIRECTORY [PREROLL_SECONDS]\n"
         "    stop-recording NAME\n"
+        "    list-recordings [DIRECTORY] | recording-info SESSION_DIRECTORY\n"
+        "    play-recording SESSION_DIRECTORY [OUTPUT_NODE]\n"
+        "    playback-status | stop-playback | pause-playback on|off\n"
+        "    seek-playback SECONDS | loop-playback off|START_SECONDS END_SECONDS\n"
+        "    mute-playback TRACK on|off\n"
         "    create-route-rule NAME OUTPUT_PORT INPUT_PORT [OPTIONS]\n"
         "        --match exact|glob --priority N --exclusive-group NAME\n"
         "        --fallback INPUT_PORT (repeatable) --switch-delay MS\n"
@@ -255,7 +270,7 @@ int main(int argc, char **argv) {
         setlocale(LC_NUMERIC, "C");
         int parse_status = cli_parse(argc - optind, argv + optind, &cli_request);
         if (parse_status) return parse_status;
-        if (!timeout_set && (cli_request.command == CLI_DIAGNOSTICS || cli_request.command == CLI_METER))
+        if (!timeout_set && (cli_request.command == CLI_DIAGNOSTICS || cli_request.command == CLI_METER || cli_request.command==CLI_ANALYZE))
             cli_request.timeout_ms = cli_request.index + 5000;
         if (!timeout_set && (cli_request.command == CLI_LOAD_SCENE || cli_request.command == CLI_RESTORE_STARTUP
             || (cli_request.command == CLI_CAPTURE && (!strcmp(cli_request.kind, "export-history") || !strcmp(cli_request.kind, "record-history") || !strcmp(cli_request.kind, "stop-recording") || !strcmp(cli_request.kind, "stop-history")))

@@ -35,6 +35,7 @@ enum cli_command {
     CLI_BYPASS_EFFECT_STAGE,
     CLI_SAVE_SCENE,
     CLI_LOAD_SCENE,
+    CLI_PREVIEW_SCENE,
     CLI_LIST_SCENES,
     CLI_DELETE_SCENE,
     CLI_CHECK_SCENE,
@@ -60,6 +61,12 @@ enum cli_command {
     CLI_CAPTURE_WORKER,
     CLI_AUTOMATION,
     CLI_AUTOMATION_DAEMON,
+    CLI_OBJECT_INFO,
+    CLI_RECORDING_LIBRARY,
+    CLI_PLAYBACK,
+    CLI_PLAYBACK_WORKER,
+    CLI_ANALYZE,
+    CLI_MAINTENANCE,
 };
 
 enum cli_mute_value {
@@ -92,11 +99,14 @@ struct cli_request {
     bool route_delay_set, route_clear_fallbacks;
     enum cli_list_kind list_kind;
     bool json;
+    bool analysis_spectrum;
     bool available_only;
+    bool scene_backup;
     bool route_glob;
     unsigned timeout_ms;
     float volume;
     double value;
+    double second_value;
     int worker_ready_fd;
     bool worker_private;
     int32_t index;
