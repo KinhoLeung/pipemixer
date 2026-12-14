@@ -29,9 +29,12 @@ def main():
         ui=ViewTui();ui.send(b'r')
         index=next(i for i,p in enumerate(sorted_ports('output')) if p['node_name']==history.SOURCES[0])
         ui.send(b'g'+b'j'*index);ui.send(b'R\n')
-        lines=ui.screen.text.splitlines();first=next(i for i,line in enumerate(lines) if 'Start 10-second cache' in line)
-        other=next(i for i,line in enumerate(lines) if history.SOURCES[1] in line and '[ ]' in line)
-        ui.send(b'g'+b'j'*(other-first)+b' ')
+        ui.send(b'gjj')
+        for _ in range(256):
+            if '> [ ] '+history.SOURCES[1] in ui.screen.text:break
+            ui.send(b'j')
+        else:raise AssertionError(ui.screen.text)
+        ui.send(b' ')
         assert '(2/8)' in ui.screen.text and '[x] '+history.SOURCES[1] in ui.screen.text,ui.screen.text
         ui.send(b'g\n')
         graph.wait_for(lambda:any(s['name']=='history1' for s in json.loads(command('--json','list-history').stdout)))
