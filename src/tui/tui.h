@@ -27,6 +27,8 @@ struct tui_tab {
     bool user_changed_focus;
 };
 
+enum tui_sidebar_view { TUI_SIDEBAR_NONE, TUI_SIDEBAR_HELP, TUI_SIDEBAR_NOTICES, TUI_SIDEBAR_DETAILS };
+
 struct tui {
     int term_height, term_width;
 
@@ -35,6 +37,7 @@ struct tui {
 
     bool menu_active;
     bool routing_active;
+    enum tui_sidebar_view sidebar;
     struct tui_menu *menu;
 
     int tabs_count, tab_index;
@@ -84,13 +87,14 @@ struct tui_tab_item {
             struct wstring info, description;
 
             bool muted;
+            bool replacing, channels_pending;
             struct peak_meter *meter;
 
             unsigned n_channels;
             bool unlocked_channels;
             unsigned focused_channel;
             struct channel_info {
-                const char *name;
+                char *name;
                 float volume;
             } *channels;
 
@@ -159,16 +163,34 @@ void tui_bind_select_target(union tui_bind_data data);
 void tui_bind_select_profile(union tui_bind_data data);
 void tui_bind_toggle_routing(union tui_bind_data data);
 void tui_bind_toggle_language(union tui_bind_data data);
+void tui_bind_show_help(union tui_bind_data data);
+int tui_content_height(void);
+int tui_content_width(void);
+void tui_relayout(void);
+void tui_menu_attach(struct tui_menu *menu);
+void tui_menu_attach_node(struct tui_menu *menu, uint32_t id);
+void tui_finish_effect_replacements(void);
 void tui_bind_manage_audio(union tui_bind_data data);
 void tui_bind_manage_effects(union tui_bind_data data);
 void tui_bind_manage_scenes(union tui_bind_data data);
+struct scene_job;
+void tui_scene_load_job(struct scene_job *job, const char *label);
 void tui_bind_manage_routing_rules(union tui_bind_data data);
 void tui_bind_save_routing_batch(union tui_bind_data data);
 void tui_bind_manage_monitors(union tui_bind_data data);
 void tui_bind_diagnostics(union tui_bind_data data);
 void tui_bind_manage_recording(union tui_bind_data data);
 void tui_bind_manage_automation(union tui_bind_data data);
+void tui_bind_manage_maintenance(union tui_bind_data data);
 void tui_notice(const char *message);
+void tui_notice_error(const char *message);
+void tui_notice_progress(const char *message);
+void tui_bind_show_notices(union tui_bind_data data);
+void tui_bind_show_details(union tui_bind_data data);
+void tui_bind_edit_display_name(union tui_bind_data data);
+void tui_bind_edit_note(union tui_bind_data data);
+void tui_bind_parameter_adjust(union tui_bind_data data);
+void tui_bind_parameter_reset(union tui_bind_data data);
 void tui_bind_monitor_solo(union tui_bind_data data);
 void tui_bind_monitor_listen(union tui_bind_data data);
 void tui_bind_monitor_clear_solo(union tui_bind_data data);

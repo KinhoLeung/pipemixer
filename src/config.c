@@ -373,6 +373,16 @@ static bool parse_bind(struct parser_context ctx) {
         ADD_BIND(keycode, tui_bind_manage_audio, nothing, NOTHING);
     } else if (streq(ctx.key, "manage-effects")) {
         ADD_BIND(keycode, tui_bind_manage_effects, nothing, NOTHING);
+    } else if (streq(ctx.key, "show-help")) {
+        ADD_BIND(keycode, tui_bind_show_help, nothing, NOTHING);
+    } else if (streq(ctx.key, "show-notices")) {
+        ADD_BIND(keycode, tui_bind_show_notices, nothing, NOTHING);
+    } else if (streq(ctx.key, "show-details")) {
+        ADD_BIND(keycode, tui_bind_show_details, nothing, NOTHING);
+    } else if (streq(ctx.key, "edit-display-name")) {
+        ADD_BIND(keycode, tui_bind_edit_display_name, nothing, NOTHING);
+    } else if (streq(ctx.key, "edit-note")) {
+        ADD_BIND(keycode, tui_bind_edit_note, nothing, NOTHING);
     } else if (streq(ctx.key, "manage-scenes")) {
         ADD_BIND(keycode, tui_bind_manage_scenes, nothing, NOTHING);
     } else if (streq(ctx.key, "manage-routing-rules")) {
@@ -381,6 +391,8 @@ static bool parse_bind(struct parser_context ctx) {
         ADD_BIND(keycode, tui_bind_save_routing_batch, nothing, NOTHING);
     } else if (streq(ctx.key, "diagnostics")) {
         ADD_BIND(keycode, tui_bind_diagnostics, nothing, NOTHING);
+    } else if (streq(ctx.key,"manage-maintenance")) {
+        ADD_BIND(keycode,tui_bind_manage_maintenance,nothing,NOTHING);
     } else if (streq(ctx.key, "manage-automation")) {
         ADD_BIND(keycode, tui_bind_manage_automation, nothing, NOTHING);
     } else if (streq(ctx.key, "manage-recording")) {
@@ -393,6 +405,16 @@ static bool parse_bind(struct parser_context ctx) {
         ADD_BIND(keycode, tui_bind_monitor_listen, nothing, NOTHING);
     } else if (streq(ctx.key, "monitor-clear-solo")) {
         ADD_BIND(keycode, tui_bind_monitor_clear_solo, nothing, NOTHING);
+    } else if (streq(ctx.key, "parameter-decrease-coarse")) {
+        ADD_BIND(keycode, tui_bind_parameter_adjust, index, -1000);
+    } else if (streq(ctx.key, "parameter-increase-coarse")) {
+        ADD_BIND(keycode, tui_bind_parameter_adjust, index, 1000);
+    } else if (streq(ctx.key, "parameter-decrease-fine")) {
+        ADD_BIND(keycode, tui_bind_parameter_adjust, index, -10);
+    } else if (streq(ctx.key, "parameter-increase-fine")) {
+        ADD_BIND(keycode, tui_bind_parameter_adjust, index, 10);
+    } else if (streq(ctx.key, "parameter-reset")) {
+        ADD_BIND(keycode, tui_bind_parameter_reset, nothing, NOTHING);
     } else if (streq(ctx.key, "confirm-selection")) {
         ADD_BIND(keycode, tui_bind_confirm_selection, nothing, NOTHING);
     } else if (streq(ctx.key, "cancel-selection")) {

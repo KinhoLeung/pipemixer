@@ -141,7 +141,7 @@ def main():
         assert b'Chain ' in ui.send(b'j' * index + b'\n')
         ui.send(b'\n'); ui.send(b'l')
         graph.wait_for(lambda: params()['gain1:Mult'] > .25)
-        ui.send(b'\n')
+        ui.send(b'\x7f')
         graph.wait_for(lambda: params()['gain1:Mult'] == 1)
         ui.send(b'\x1b'); ui.send(b'a')
         ui.send(b'jjjjj\n')  # Gain is the sixth processor.

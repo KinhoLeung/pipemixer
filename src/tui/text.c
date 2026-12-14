@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include <limits.h>
 #include <string.h>
 #include <wchar.h>
 
@@ -38,6 +39,34 @@ int tui_text_width(const char *text) {
     int width = tui_wide_width(wide);
     free(wide);
     return width;
+}
+
+int tui_body_width(int width, bool sidebar) {
+    return sidebar && width >= 80 ? width - (width / 3 < 45 ? width / 3 : 45) - 1 : width;
+}
+
+void tui_text_short(const char *text, int columns, char *out, size_t size) {
+    if (!size) return;
+    if (columns <= 0) { out[0] = 0; return; }
+    wchar_t *wide = decode(text);
+    bool clipped = tui_wide_width(wide) > columns;
+    int used = 0, limit = columns - (clipped ? 1 : 0);
+    size_t bytes = 0;
+    mbstate_t state = {0};
+    for (unsigned i = 0; wide[i]; i++) {
+        int cells = wcwidth(wide[i]);
+        if (used + cells > limit) break;
+        char encoded[MB_LEN_MAX]; size_t n = wcrtomb(encoded, wide[i], &state);
+        if (n == (size_t)-1 || bytes + n + 1 >= size) { clipped = true; break; }
+        memcpy(out + bytes, encoded, n); bytes += n; used += cells;
+    }
+    if (clipped && columns > 0) {
+        char encoded[MB_LEN_MAX]; size_t n = wcrtomb(encoded, L'…', &state);
+        if (n == (size_t)-1) { encoded[0] = '.'; n = 1; }
+        if (bytes + n < size) { memcpy(out + bytes, encoded, n); bytes += n; }
+    }
+    out[bytes] = 0;
+    free(wide);
 }
 
 int tui_write_wide(WINDOW *win, int y, int x, const wchar_t *text, int columns) {

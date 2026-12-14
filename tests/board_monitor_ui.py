@@ -1,5 +1,6 @@
 """Monitor creation, editable mix/Solo and listen source controls in the TUI."""
 import json
+import os
 import shutil
 import subprocess
 import time
@@ -47,6 +48,7 @@ def menu(ui, keys):
 
 
 def main():
+    global NAME
     shutil.rmtree(CONFIG, ignore_errors=True)
     ui = daemon = None; tones = []
     try:
@@ -63,9 +65,13 @@ def main():
         daemon = rules.start(); ui = ViewTui(); ui.send(b'r'); focus(ui, OUTPUTS[0])
         ui.send(b'M'); assert 'Independent monitors' in ui.screen.text, ui.screen.text
         ui.send(b'\n'); assert 'Monitor output' in ui.screen.text
-        ui.send(b'\n'); graph.wait_for(lambda: ready([OUTPUTS[0]]))
-        assert 'Monitor monitor1' in ui.screen.text, ui.screen.text
-        rules.command('set-volume', 'pipemixer.monitor.monitor1.output', '100'); rules.command('set-mute', 'pipemixer.monitor.monitor1.output', 'off')
+        ui.send(b'\n')
+        created = json.loads(rules.command('--json', 'list-monitors').stdout)['monitors']
+        assert len(created) == 1, created
+        NAME = created[0]['name']
+        graph.wait_for(lambda: ready([OUTPUTS[0]]))
+        assert 'Monitor ' + NAME in ui.screen.text, ui.screen.text
+        rules.command('set-volume', 'pipemixer.monitor.' + NAME + '.output', '100'); rules.command('set-mute', 'pipemixer.monitor.' + NAME + '.output', 'off')
         baseline = capture(OUTPUTS[2])[0]
         ui.send(b'jj\n'); assert 'normal mix sources' in ui.screen.text
         pick_node(ui, OUTPUTS[1]); graph.wait_for(lambda: ready(OUTPUTS[:2])); ui.send(b'\x1b')
@@ -73,7 +79,7 @@ def main():
         print('PASS TUI creates a monitor from selected source/destination and edits its normal mix, while main PCM stays unchanged', flush=True)
 
         focus(ui, OUTPUTS[0]); ui.send(b'S'); graph.wait_for(lambda: ready([OUTPUTS[0]], 'solo'))
-        ui.drain(1.2); assert 'Monitor:monitor1 solo [1 Solo]' in ui.screen.text, ui.screen.text
+        ui.drain(1.2); assert 'Solo:1' in ''.join(ui.screen.cells[-2]) and 'solo:' in ''.join(ui.screen.cells[-2]), ui.screen.text
         focus(ui, OUTPUTS[1]); ui.send(b'S'); graph.wait_for(lambda: ready(OUTPUTS[:2], 'solo'))
         ui.send(b'S'); graph.wait_for(lambda: ready([OUTPUTS[0]], 'solo'))
         ui.send(b'U'); graph.wait_for(lambda: ready(OUTPUTS[:2]))
@@ -90,7 +96,7 @@ def main():
         pick_node(ui, OUTPUTS[1]); graph.wait_for(lambda: ready([OUTPUTS[1]], 'solo')); ui.resize(8, 32); ui.resize(30, 120)
         ui.send(b'\x1b'); menu(ui, b'jjjj\n'); graph.wait_for(lambda: ready([OUTPUTS[2]], 'listen'))
         ui.send(b'\x1b'); menu(ui, b'\n'); graph.wait_for(lambda: ready(OUTPUTS[:2])); ui.send(b'\x1b')
-        ui.send(b'v'); ui.send(b'M\n'); assert 'Monitor monitor1' in ui.screen.text; ui.send(b'\x1b')
+        ui.send(b'v'); ui.send(b'M\n'); assert 'Monitor ' + NAME in ui.screen.text; ui.send(b'\x1b')
         # Mouse opens the menu item without connecting the matrix beneath it.
         ui.send(b'M'); before = graph.query('links')
         ui.send(b'\x1b[<64;45;9M\x1b[<65;45;9M'); ui.send(b'\x1b'); assert graph.query('links') == before
@@ -105,15 +111,21 @@ def main():
         assert {l['id'] for l in graph.query('links') if l['input']['node_name'] == INPUTS[2]} == main_ids
         print('PASS monitor can be disabled, enabled and deleted from the main TUI; main paths retained', flush=True)
     finally:
-        if ui:
-            ui.send(b'\x1b'); ui.close()
-        for process in tones: process.terminate(); process.wait(timeout=3)
-        rules.command('delete-monitor', NAME, check=False)
-        if daemon and daemon.poll() is None:
-            graph.wait_for(lambda: not any(n['kind'] == 'monitor' and n['group'] == NAME for n in graph.query()['nodes']))
-        rules.stop(daemon)
-        for name in reversed(GROUPS): rules.command('delete-bus', name)
-        shutil.rmtree(CONFIG, ignore_errors=True)
+        try:
+            if ui:
+                if ui.process.poll() is None:
+                    ui.close()
+                else:
+                    os.close(ui.master)
+                    ui.log.close()
+        finally:
+            for process in tones: process.terminate(); process.wait(timeout=3)
+            rules.command('delete-monitor', NAME, check=False)
+            if daemon and daemon.poll() is None:
+                graph.wait_for(lambda: not any(n['kind'] == 'monitor' and n['group'] == NAME for n in graph.query()['nodes']))
+            rules.stop(daemon)
+            for name in reversed(GROUPS): rules.command('delete-bus', name)
+            shutil.rmtree(CONFIG, ignore_errors=True)
     graph.reference_check()
     print('MONITOR TUI AND SOURCE SWITCHING PASSED', flush=True)
 

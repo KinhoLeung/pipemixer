@@ -14,12 +14,21 @@
 #include "tui/tui.h"
 #include "tui/pad.h"
 #include "tui/text.h"
+#include "tui/help.h"
+#include "tui/status.h"
+#include "diagnostics.h"
+#include "tui/notices.h"
+#include "tui/inspect.h"
+#include "tui/number.h"
 #include "tui/routing.h"
 #include "tui/monitors.h"
 #include "tui/effects.h"
+#include "tui/scenes.h"
 #include "tui/diagnostics-ui.h"
+#include "tui/maintenance-ui.h"
 #include "tui/recording-ui.h"
 #include "tui/automation-ui.h"
+#include "tui/automation-editor.h"
 #include "automation.h"
 #include "macros.h"
 #include "log.h"
@@ -33,6 +42,9 @@
 #include "pw/managed.h"
 #include "scene.h"
 #include "route-rules.h"
+#include "labels.h"
+#include "tui/input.h"
+#include "tui/object-info.h"
 
 #define FOR_EACH_TAB(var) for (int var = 0; var < tui.tabs_count; var++)
 
@@ -45,15 +57,18 @@ enum color_pair {
 
 struct tui tui = {0};
 static bool button_motion_tracking = false;
-static WINDOW *notice_win;
-static char notice[1024];
-static time_t notice_until;
+static int first_tab;
+static int tab_x[TUI_TAB_TYPE_COUNT], tab_end[TUI_TAB_TYPE_COUNT];
+static struct { uint64_t token, time; unsigned index; int x, y; } menu_click;
 static uint32_t effect_menu_id = PW_ID_ANY;
+static char effect_menu_serial[32];
 static struct scene_job *scene_pending;
 static time_t scene_deadline;
+static bool scene_quit_pending;
 static char **scene_names;
 static unsigned scene_count;
 static struct route_rule *route_menu_rules;
+static bool labels_menu_dirty, labels_nodes_dirty;
 static unsigned route_menu_count;
 static bool route_menu_active;
 static time_t route_menu_tick;
@@ -65,10 +80,74 @@ static struct {
 } audio_pending;
 
 static void show_notice(const char *message) {
-    snprintf(notice, sizeof(notice), "%s", tr(message));
-    notice_until = time(NULL) + 6;
+    tui_notice(message);
 }
-void tui_notice(const char *message) { show_notice(message); }
+
+int tui_content_height(void) { return MAX(1, tui.term_height - 4); }
+int tui_content_width(void) { return tui_body_width(tui.term_width, tui.sidebar != TUI_SIDEBAR_NONE); }
+
+static const char *item_serial(const struct tui_tab_item *item) {
+    return item->type == TUI_TAB_ITEM_TYPE_DEVICE ? device_serial(item->as.device.dev)
+                                                : node_meter_target(item->as.node.node);
+}
+
+static void update_menu_anchor(struct tui_menu *menu) {
+    if (!menu->anchor.serial[0]) return;
+    menu->anchor.active = false;
+    if (menu->anchor.routing) {
+        if (tui.routing_active) routing_menu_update(menu, tui_content_height() + 1, tui_content_width());
+        return;
+    }
+    if (tui.routing_active || menu->anchor.tab != tui.tab_index) return;
+    const struct tui_tab *tab = &tui.tabs[tui.tab_index];
+    LIST_FOREACH(elem, &tab->items) {
+        const struct tui_tab_item *item = CONTAINER_OF(elem, struct tui_tab_item, link);
+        if ((item->type == TUI_TAB_ITEM_TYPE_DEVICE) != menu->anchor.device
+            || !streq(item_serial(item), menu->anchor.serial)) continue;
+        int row = item->pos - tab->scroll_pos + 2;
+        if (row < 1 || row > tui_content_height()) return;
+        menu->anchor.active = true;
+        menu->anchor.x = 2; menu->anchor.y = row;
+        return;
+    }
+}
+
+static void attach_menu_item(struct tui_menu *menu, const struct tui_tab_item *item) {
+    if (!item || tui.routing_active) return;
+    menu->anchor.tab = tui.tab_index;
+    menu->anchor.device = item->type == TUI_TAB_ITEM_TYPE_DEVICE;
+    snprintf(menu->anchor.serial, sizeof(menu->anchor.serial), "%s", item_serial(item) ?: "");
+    update_menu_anchor(menu);
+}
+
+void tui_menu_attach(struct tui_menu *menu) {
+    if (tui.routing_active) {
+        routing_menu_attach(menu, routing_selected_node(false));
+        return;
+    }
+    attach_menu_item(menu, tui.tabs[tui.tab_index].focused);
+}
+
+void tui_menu_attach_node(struct tui_menu *menu, uint32_t id) {
+    if (tui.routing_active) {
+        routing_menu_attach(menu, id);
+        return;
+    }
+    const struct tui_tab *tab = &tui.tabs[tui.tab_index];
+    const struct graph_node *target = graph_node_find(id);
+    const char *group = target ? dict_get(&target->props, "pipemixer.group") : NULL;
+    LIST_FOREACH(elem, &tab->items) {
+        const struct tui_tab_item *item = CONTAINER_OF(elem, struct tui_tab_item, link);
+        if (item->type != TUI_TAB_ITEM_TYPE_NODE) continue;
+        const struct dict *props = node_properties(item->as.node.node);
+        if (item->as.node.id == id || (item == tab->focused && group
+            && streq(group, dict_get(props, "pipemixer.group"))
+            && streq(dict_get(&target->props, "pipemixer.kind"), dict_get(props, "pipemixer.kind")))) {
+            attach_menu_item(menu, item);
+            return;
+        }
+    }
+}
 
 static bool uses_xterm_mouse_protocol(void) {
     const char *term = getenv("TERM");
@@ -91,12 +170,12 @@ struct node_layout {
 };
 
 static struct node_layout get_node_layout(void) {
-    const int usable_width = tui.term_width - 2;
+    const int usable_width = MAX(0, tui_content_width() - 2);
     const int two_thirds = usable_width / 3 * 2;
     const int bar_width_max = MAX(0, two_thirds - 14);
-    const int bar_width = (bar_width_max / 15) * 15;
-    const int volume_area_width = bar_width + 14;
-    const int info_area_width = usable_width - volume_area_width - 1;
+    const int bar_width = MIN(45, (bar_width_max / 15) * 15);
+    const int volume_area_width = MIN(usable_width, bar_width + 14);
+    const int info_area_width = MAX(0, usable_width - volume_area_width - 1);
     const int volume_area_start = 1 + info_area_width + 1;
     return (struct node_layout){
         .usable_width = usable_width,
@@ -224,17 +303,29 @@ static void tui_tab_item_draw_node(const struct tui_tab_item *const item,
     }
 
     DRAW(DESCRIPTION) {
-        int cols = 0;
+        if (focused) wattron(win, A_REVERSE);
+        int cols = tui_write_text(win, item->pos + 1, info_area_start,
+                                 focused ? "> " : "  ", usable_width);
         if (d->is_default) {
-            cols += print_with_ellipsis(win, item->pos + 1, info_area_start,
-                                        L"[*] ", wcslen(L"[*] "), usable_width);
+            cols += tui_write_text(win, item->pos + 1, info_area_start + cols,
+                                   tr("[default] "), usable_width - cols);
         }
+        if (muted) cols += tui_write_text(win, item->pos + 1, info_area_start + cols,
+                                         tr("[muted] "), usable_width - cols);
+        if (monitor_ui_is_solo(graph_node_name(d->id)))
+            cols += tui_write_text(win, item->pos + 1, info_area_start + cols, "[Solo] ", usable_width - cols);
+        const struct graph_node *live = graph_node_find(d->id);
+        const struct graph_control *wet = live ? graph_control_find(live, "wet:Mult") : NULL;
+        const struct graph_control *dry = live ? graph_control_find(live, "dry:Mult") : NULL;
+        if (wet && dry && wet->has_value && dry->has_value && wet->value == 0 && dry->value == 1)
+            cols += tui_write_text(win, item->pos + 1, info_area_start + cols, tr("[bypassed] "), usable_width - cols);
         cols += print_with_ellipsis(win, item->pos + 1, info_area_start + cols,
                                     d->info.data, d->info.len, usable_width - cols);
 
         for (int i = cols; i < usable_width; i++) {
             waddch(win, ' ');
         }
+        wattroff(win, A_REVERSE);
     }
 
     DRAW(CHANNELS) {
@@ -249,6 +340,11 @@ static void tui_tab_item_draw_node(const struct tui_tab_item *const item,
 
             const int vol_int = (int)roundf(c->volume * 100);
 
+            if (usable_width < 20) {
+                char value[64]; snprintf(value, sizeof(value), "%s %d%%", c->name, vol_int);
+                tui_write_text(win, pos, 1, value, usable_width);
+                continue;
+            }
             mvwprintw(win, pos, volume_area_start, "%5s %-3d ", c->name, vol_int);
 
             /* draw volume bar */
@@ -314,7 +410,7 @@ static void tui_tab_item_draw_node(const struct tui_tab_item *const item,
         wattroff(win, A_DIM);
     }
 
-    DRAW(DECORATIONS) {
+    DRAW(DECORATIONS) if (volume_bar_width > 0) {
         if (muted) {
             wattron(win, A_DIM);
         }
@@ -413,14 +509,14 @@ routes_end:
         /* box */
         wmove(win, item->pos, 0);
         waddwstr(win, config.borders.tl);
-        for (int x = 1; x < tui.term_width - 1; x++) {
+        for (int x = 1; x < tui_content_width() - 1; x++) {
             waddwstr(win, config.borders.ts);
         }
         waddwstr(win, config.borders.tr);
 
         wmove(win, item->pos + item->height - 1, 0);
         waddwstr(win, config.borders.bl);
-        for (int x = 1; x < tui.term_width - 1; x++) {
+        for (int x = 1; x < tui_content_width() - 1; x++) {
             waddwstr(win, config.borders.bs);
         }
         waddwstr(win, config.borders.br);
@@ -431,7 +527,7 @@ routes_end:
         }
 
         for (int y = 1; y < item->height - 1; y++) {
-            wmove(win, item->pos + y, tui.term_width - 1);
+            wmove(win, item->pos + y, tui_content_width() - 1);
             waddwstr(win, config.borders.ls);
         }
     }
@@ -448,7 +544,7 @@ static void tui_tab_item_draw_device(const struct tui_tab_item *const item,
     const struct tui_tab_item_device_data *d = &item->as.device;
     const struct device *dev = item->as.device.dev;
 
-    const int usable_width = tui.term_width - 2; /* account for box borders */
+    const int usable_width = tui_content_width() - 2; /* account for box borders */
 
     const bool focused = item->focused;
 
@@ -468,12 +564,15 @@ static void tui_tab_item_draw_device(const struct tui_tab_item *const item,
     }
 
     DRAW(DESCRIPTION) {
-        int cols = print_with_ellipsis(win, item->pos + 1, 1,
-                                       d->info.data, d->info.len, usable_width);
+        if (focused) wattron(win, A_REVERSE);
+        int cols = tui_write_text(win, item->pos + 1, 1, focused ? "> " : "  ", usable_width);
+        cols += print_with_ellipsis(win, item->pos + 1, 1 + cols,
+                                    d->info.data, d->info.len, usable_width - cols);
 
         for (int i = cols; i < usable_width; i++) {
             waddch(win, ' ');
         }
+        wattroff(win, A_REVERSE);
     }
 
     DRAW(PROFILES) {
@@ -523,14 +622,14 @@ static void tui_tab_item_draw_device(const struct tui_tab_item *const item,
     DRAW(BORDERS) {
         wmove(win, item->pos, 0);
         waddwstr(win, config.borders.tl);
-        for (int x = 1; x < tui.term_width - 1; x++) {
+        for (int x = 1; x < tui_content_width() - 1; x++) {
             waddwstr(win, config.borders.ts);
         }
         waddwstr(win, config.borders.tr);
 
         wmove(win, item->pos + item->height - 1, 0);
         waddwstr(win, config.borders.bl);
-        for (int x = 1; x < tui.term_width - 1; x++) {
+        for (int x = 1; x < tui_content_width() - 1; x++) {
             waddwstr(win, config.borders.bs);
         }
         waddwstr(win, config.borders.br);
@@ -541,7 +640,7 @@ static void tui_tab_item_draw_device(const struct tui_tab_item *const item,
         }
 
         for (int y = 1; y < item->height - 1; y++) {
-            wmove(win, item->pos + y, tui.term_width - 1);
+            wmove(win, item->pos + y, tui_content_width() - 1);
             waddwstr(win, config.borders.ls);
         }
     }
@@ -569,7 +668,8 @@ static void tui_tab_item_draw(const struct tui_tab_item *const item,
 
 static void start_node_meter(struct tui_tab_item *item) {
     if (item->type != TUI_TAB_ITEM_TYPE_NODE || item->tab_index != tui.tab_index
-        || item->as.node.n_channels == 0 || item->as.node.meter || !tui.peak_source) {
+        || item->as.node.n_channels == 0 || item->as.node.meter
+        || item->as.node.channels_pending || !tui.peak_source) {
         return;
     }
 
@@ -604,7 +704,12 @@ static void tui_tab_item_ensure_visible(const struct tui_tab_item *const item) {
     struct tui_tab *const tab = &tui.tabs[item->tab_index];
 
     /* minus top bar */
-    const int visible_height = tui.term_height - 1;
+    const int visible_height = tui_content_height();
+
+    if (item->height > visible_height) {
+        tab->scroll_pos = item->pos;
+        return;
+    }
 
     if (tab->scroll_pos > item->pos) {
         tab->scroll_pos = item->pos;
@@ -753,45 +858,67 @@ static void redraw_current_tab(void) {
         /* empty tab */
         const char *empty = tr("Empty");
         wattron(tui.pad_win, A_DIM);
-        tui_write_text(tui.pad_win, (tui.term_height - 1) / 2,
-                       MAX(0, (tui.term_width - tui_text_width(empty)) / 2),
-                       empty, tui.term_width);
+        tui_write_text(tui.pad_win, tui_content_height() / 2,
+                       MAX(0, (tui_content_width() - tui_text_width(empty)) / 2),
+                       empty, tui_content_width());
         wattroff(tui.pad_win, A_DIM);
     }
 }
 
 static void redraw_status_bar(void) {
     werase(tui.bar_win);
-    int x = 0;
-    FOR_EACH_TAB(tab_index) {
-        int attribute = tab_index == tui.tab_index ? A_BOLD : A_DIM;
-        wattron(tui.bar_win, attribute);
-        const char *name = tui_tab_name(tui.tabs[tab_index].type);
-        tui_write_text(tui.bar_win, 0, x, name, tui.term_width - x);
-        wattroff(tui.bar_win, attribute);
-        x += tui_text_width(name) + 3;
+    int total = 0;
+    FOR_EACH_TAB(i) total += tui_text_width(tui_tab_name(tui.tabs[i].type)) + 3;
+    int space = MAX(1, tui.term_width - (total > tui.term_width ? 2 : 0));
+    if (total <= tui.term_width) first_tab = 0;
+    else {
+        first_tab = MIN(first_tab, tui.tab_index);
+        for (;;) {
+            int needed = 0;
+            for (int i = first_tab; i <= tui.tab_index; i++) needed += tui_text_width(tui_tab_name(tui.tabs[i].type)) + 3;
+            if (needed <= space || first_tab == tui.tab_index) break;
+            first_tab++;
+        }
     }
-    const char *hint = tr("F2: language");
-    if (x + tui_text_width(hint) < tui.term_width)
-        tui_write_text(tui.bar_win, 0, x, hint, tui.term_width - x);
+    FOR_EACH_TAB(i) { tab_x[i] = -1; tab_end[i] = -1; }
+    int x = first_tab ? 1 : 0;
+    if (first_tab) tui_write_text(tui.bar_win, 0, 0, "<", 1);
+    for (int tab_index = first_tab; tab_index < tui.tabs_count; tab_index++) {
+        const char *name = tui_tab_name(tui.tabs[tab_index].type);
+        int width = tui_text_width(name);
+        if (tab_index > first_tab && x + width > space) break;
+        int attribute = tab_index == tui.tab_index ? A_BOLD | A_REVERSE : A_DIM;
+        wattron(tui.bar_win, attribute);
+        int used = tui_write_text(tui.bar_win, 0, x, name, space - x);
+        wattroff(tui.bar_win, attribute);
+        tab_x[tab_index] = x; tab_end[tab_index] = MIN(tui.term_width, x + used + 3);
+        x += used + 3;
+    }
+    if (tab_x[tui.tabs_count - 1] < 0) tui_write_text(tui.bar_win, 0, tui.term_width - 1, ">", 1);
 }
 
 void tui_bind_toggle_language(union tui_bind_data data) {
     if (!i18n_toggle_language()) {
-        show_notice("Chinese requires a UTF-8 locale; language remains English");
+        tui_notice_error("Chinese requires a UTF-8 locale; language remains English");
         return;
     }
     /* Reopen menus in the new language; detached operations keep running. */
-    tui_bind_cancel_selection((union tui_bind_data){0});
-    routing_language_changed();
+    if (!scene_pending && !scene_ui_active() && !tui_input_active() && !automation_editor_active() && !recording_ui_active() && !diagnostic_ui_active() && !maintenance_ui_active()) tui_bind_cancel_selection((union tui_bind_data){0});
+    automation_editor_refresh();
+    recording_ui_refresh();
+    diagnostic_ui_refresh();
+    maintenance_ui_refresh();
+    labels_menu_dirty = true;
+    scene_ui_poll(); routing_language_changed();
     redraw_current_tab();
     redraw_status_bar();
-    show_notice(i18n_is_chinese() ? "Language: Chinese (F2 switches back)"
-                               : "Language: English (F2 switches back)");
+    char message[640];
+    snprintf(message, sizeof(message), tr("Language: %s (%s switches back)"), tr(i18n_is_chinese() ? "Chinese" : "English"), tui_bind_keys(tui_bind_toggle_language, NOTHING));
+    show_notice(message);
 }
 
 void tui_bind_focus_last(union tui_bind_data data) {
-    if (tui.menu_active) { tui.menu->selected = tui.menu->n_items - 1; return; }
+    if (tui.menu_active) { unsigned count = tui_menu_count(tui.menu); tui.menu->selected = count ? count - 1 : 0; return; }
     struct tui_tab *const tab = &tui.tabs[tui.tab_index];
 
     if (list_is_empty(&tab->items)) {
@@ -826,7 +953,7 @@ void tui_bind_change_volume(union tui_bind_data data) {
 
     const struct node *node = focused->as.node.node;
     int result=automation_take_control(node_id(node),NULL);
-    if(result<0){show_notice(strerror(-result));return;}
+    if(result<0){tui_notice_error(strerror(-result));return;}
     if (focused->as.node.unlocked_channels) {
         node_change_volume(node, false, delta, focused->as.node.focused_channel);
     } else {
@@ -844,7 +971,7 @@ void tui_bind_set_volume(union tui_bind_data data) {
 
     const struct node *node = focused->as.node.node;
     int result=automation_take_control(node_id(node),NULL);
-    if(result<0){show_notice(strerror(-result));return;}
+    if(result<0){tui_notice_error(strerror(-result));return;}
     if (focused->as.node.unlocked_channels) {
         node_change_volume(node, true, vol, focused->as.node.focused_channel);
     } else {
@@ -987,7 +1114,7 @@ static const char *target_node_label(const struct node *node) {
     const struct dict *props = node_properties(node);
     const char *description = dict_get(props, "node.description");
     const char *name = dict_get(props, "node.name");
-    return description ?: name ?: tr("Unnamed device");
+    return labels_node_display(props) ?: description ?: name ?: tr("Unnamed device");
 }
 
 struct target_menu_candidates {
@@ -1047,6 +1174,7 @@ void tui_bind_select_target(union tui_bind_data data) {
     tui.menu = tui_menu_create(candidates.count + 1);
     tui.menu->callback = on_target_selection_done;
     tui.menu->data.uint = focused->as.node.id;
+    tui_menu_attach(tui.menu);
     tui_menu_resize(tui.menu, tui.term_width, tui.term_height);
     wstring_printf(&tui.menu->header, trw(L"Select %ls for %ls"),
                    stream_class == STREAM_OUTPUT_AUDIO ? trw(L"output") : trw(L"input"),
@@ -1086,25 +1214,26 @@ static void collect_managed(const struct graph_node *node, void *data) {
 }
 
 static void start_audio(const char *kind, uint32_t source, uint32_t destination, const char *preset) {
-    if (audio_pending.active) { show_notice(tr("An audio path is still being created")); return; }
+    if (audio_pending.active) { tui_notice_progress(tr("An audio path is still being created")); return; }
     unsigned index = 1;
     do { snprintf(audio_pending.name, sizeof(audio_pending.name), "%s%u", kind, index++); }
-    while (managed_find(kind, audio_pending.name, NULL));
+    while (managed_find(kind, audio_pending.name, NULL)
+        || (streq(kind, "bus") && (*labels_get("bus", audio_pending.name)->display_name || *labels_get("bus", audio_pending.name)->note)));
     char *src = NULL, *dest = NULL;
     if (streq(kind, "send")) {
         const struct graph_node *s = graph_node_find(source), *d = graph_node_find(destination);
-        if (!s || !d) { show_notice(tr("Selected audio endpoint disappeared")); return; }
-        if (graph_would_cycle(source, destination)) { show_notice(tr("Send would create a feedback loop")); return; }
+        if (!s || !d) { tui_notice_error(tr("Selected audio endpoint disappeared")); return; }
+        if (graph_would_cycle(source, destination)) { tui_notice_error(tr("Send would create a feedback loop")); return; }
         xasprintf(&src, "serial:%s", dict_get(&s->props, PW_KEY_OBJECT_SERIAL));
         xasprintf(&dest, "serial:%s", dict_get(&d->props, PW_KEY_OBJECT_SERIAL));
     }
     audio_pending.pid = managed_spawn(kind, audio_pending.name, preset ?: src, dest);
     free(src); free(dest);
-    if (audio_pending.pid < 0) { show_notice(strerror(-audio_pending.pid)); return; }
+    if (audio_pending.pid < 0) { tui_notice_error(strerror(-audio_pending.pid)); return; }
     snprintf(audio_pending.kind, sizeof(audio_pending.kind), "%s", kind);
     audio_pending.active = true;
     audio_pending.deadline = time(NULL) + 8;
-    show_notice(tr("Creating audio path..."));
+    tui_notice_progress(tr("Creating audio path..."));
 }
 
 static void on_send_selected(struct tui_menu *menu, struct tui_menu_item *pick) {
@@ -1116,12 +1245,13 @@ static void on_send_selected(struct tui_menu *menu, struct tui_menu_item *pick) 
 static void select_send_destination(uint32_t source) {
     struct target_menu_candidates candidates = { .media_class = AUDIO_SINK };
     pipewire_foreach_node(collect_target_node, &candidates);
-    if (!candidates.count) { show_notice(tr("No audio sink available")); free(candidates.nodes); return; }
+    if (!candidates.count) { tui_notice_error(tr("No audio sink available")); free(candidates.nodes); return; }
     qsort(candidates.nodes, candidates.count, sizeof(candidates.nodes[0]), compare_target_nodes);
     tui.menu = tui_menu_create(candidates.count);
     tui.menu->callback = on_send_selected;
     tui.menu->data.uint = source;
     wstring_printf(&tui.menu->header, trw(L"Send a copy to an output device or bus"));
+    tui_menu_attach_node(tui.menu, source);
     for (unsigned i = 0; i < candidates.count; i++) {
         wstring_printf(&tui.menu->items[i].wstr, L"%s (id:%u)", target_node_label(candidates.nodes[i]), node_id(candidates.nodes[i]));
         tui.menu->items[i].data.uint = node_id(candidates.nodes[i]);
@@ -1139,10 +1269,10 @@ static void on_audio_selected(struct tui_menu *menu, struct tui_menu_item *pick)
     else {
         const struct graph_node *node = graph_node_find(action);
         if (!node || !streq(dict_get(&node->props, "pipemixer.managed"), "1")) {
-            show_notice(tr("Audio path already disappeared")); return;
+            tui_notice_error(tr("Audio path already disappeared")); return;
         }
         int result = managed_remove(dict_get(&node->props, "pipemixer.kind"), dict_get(&node->props, "pipemixer.group"));
-        show_notice(result < 0 ? strerror(-result) : tr("Removing audio path..."));
+        if (result < 0) tui_notice_error(strerror(-result)); else tui_notice(tr("Audio path removal requested"));
     }
 }
 
@@ -1178,29 +1308,39 @@ void tui_bind_manage_audio(union tui_bind_data data) {
 static void refresh_effect_menu(void) {
     if (!tui.menu_active || effect_menu_id == PW_ID_ANY) return;
     const struct graph_node *node = graph_node_find(effect_menu_id);
-    if (!node) {
+    if (!node || !streq(effect_menu_serial, dict_get(&node->props, PW_KEY_OBJECT_SERIAL))) {
+        if (tui_number_active()) {
+            wstring_clear(&tui.menu->header);
+            wstring_appendsz(&tui.menu->header, tr("Effect disappeared"));
+            return;
+        }
         tui_bind_cancel_selection((union tui_bind_data){0});
-        show_notice(tr("Effect disappeared"));
+        tui_notice_error(tr("Effect disappeared"));
         return;
     }
     const struct graph_control *wet = graph_control_find(node, "wet:Mult");
     const struct graph_control *dry = graph_control_find(node, "dry:Mult");
     wstring_clear(&tui.menu->header);
-    wstring_printf(&tui.menu->header, trw(L"%s: h/l adjust, Enter reset, Space bypass%s"),
-                   dict_get(&node->props, "pipemixer.group"),
-                   wet && dry && wet->value == 0 && dry->value == 1 ? " [ON]" : "");
+    wstring_printf(&tui.menu->header, trw(L"Effect %s"), dict_get(&node->props, "pipemixer.group"));
+    wstring_clear(&tui.menu->details);
+    wstring_printf(&tui.menu->details, trw(L"Whole chain [%s]"),
+        tr(wet && dry && wet->value == 0 && dry->value == 1 ? "bypassed" : "active"));
+    tui_parameter_hint(tui.menu, "Space: bypass");
     for (unsigned i = 0; i < tui.menu->n_items; i++) {
         unsigned index = tui.menu->items[i].data.uint;
         if (index >= node->n_controls) continue;
         const struct graph_control *control = &node->controls[index];
         wstring_clear(&tui.menu->items[i].wstr);
-        wstring_printf(&tui.menu->items[i].wstr, L"%s = %.6g  [%.6g, %.6g]",
-                       tr_parameter(control->name), control->value, control->minimum, control->maximum);
+        wstring_printf(&tui.menu->items[i].wstr, L"%s = %.6g %s [%.6g, %.6g]",
+                       tr_parameter(control->name), control->value, tui_parameter_unit(control->name), control->minimum, control->maximum);
     }
 }
 
 static void on_scene_selected(struct tui_menu *menu, struct tui_menu_item *pick) {
     unsigned action = pick->data.uint;
+    if (action == PW_ID_ANY - 1) {
+        tui_bind_cancel_selection((union tui_bind_data){0}); scene_ui_open(NULL, true); return;
+    }
     char name[49];
     if (action == 0) {
         unsigned number = 1;
@@ -1213,7 +1353,7 @@ static void on_scene_selected(struct tui_menu *menu, struct tui_menu_item *pick)
     } else if (action != PW_ID_ANY) snprintf(name, sizeof(name), "%s", scene_names[(action - 1) / 3]);
     else snprintf(name, sizeof(name), "off");
     tui_bind_cancel_selection((union tui_bind_data){0});
-    char error[256] = {0}; int result;
+    char error[256] = {0}; int result = 0;
     if (action == 0) {
         result = scene_save(name, error, sizeof(error));
         if (!result) snprintf(error, sizeof(error), tr("Saved scene %s; press s to load it"), name);
@@ -1225,25 +1365,39 @@ static void on_scene_selected(struct tui_menu *menu, struct tui_menu_item *pick)
         result = scene_delete(name);
         snprintf(error, sizeof(error), result < 0 ? tr("Cannot delete scene: %s") : tr("Deleted scene %s"), result < 0 ? strerror(-result) : name);
     } else {
-        scene_pending = scene_load(name, error, sizeof(error));
-        if (scene_pending) { scene_deadline = time(NULL) + 30; snprintf(error, sizeof(error), tr("Loading scene %s..."), name); }
+        scene_ui_open(name, false); return;
     }
-    show_notice(error[0] ? error : tr("Scene operation failed"));
+    if (scene_pending) tui_notice_progress(error);
+    else if (result < 0) tui_notice_error(error[0] ? error : tr("Scene operation failed"));
+    else show_notice(error);
+}
+
+void tui_scene_load_job(struct scene_job *job, const char *label) {
+    char message[256]; snprintf(message, sizeof(message), tr("Loading scene %s..."), label);
+    tui_bind_cancel_selection((union tui_bind_data){0});
+    scene_pending = job; scene_deadline = time(NULL) + 30; tui_notice_progress(message);
 }
 
 static void update_route_menu(void) {
-    wstring_printf(&tui.menu->header, trw(L"Automatic routing | engine: %s | h/l: priority"), tr(route_rules_running() ? "running" : "stopped"));
+    wstring_clear(&tui.menu->header);wstring_clear(&tui.menu->details);
+    wstring_printf(&tui.menu->header, L"%s", tr("Automatic routing"));
+    wstring_printf(&tui.menu->details, trw(L"Engine: %s"), tr(route_rules_running() ? "running" : "stopped"));
+    tui_menu_controls(tui.menu, "action", "h/l: priority");
     struct route_rule_state *states = xcalloc(route_menu_count ?: 1, sizeof(*states));
     route_rules_observe(route_menu_rules, route_menu_count, states);
     for (unsigned i = 0; i < route_menu_count; i++) {
+        wstring_clear(&tui.menu->items[i * 2].wstr);wstring_clear(&tui.menu->items[i * 2 + 1].wstr);
         const struct route_rule *rule = &route_menu_rules[i];
         struct route_rule_state state = states[i];
+        char title[512]; labels_title("rule", rule->name, title, sizeof(title));
         const char *target = state.active_target == -2 ? tr("multiple targets") : state.active_target > 0 ? rule->fallbacks[state.active_target - 1] : rule->input;
         wstring_printf(&tui.menu->items[i * 2].wstr, L"%s %s [%s %u/%u%s%s p=%d g=%s]: %s -> %s",
-                       tr(rule->enabled ? "Disable" : "Enable"), rule->name, tr(state.state), state.connected_pairs, state.total_pairs,
+                       tr(rule->enabled ? "Disable" : "Enable"), title, tr(state.state), state.connected_pairs, state.total_pairs,
                        rule->glob ? tr(" glob") : "", state.using_fallback ? tr(" fallback") : "", rule->priority, rule->group ?: "-", rule->output, target);
-        wstring_printf(&tui.menu->items[i * 2 + 1].wstr, trw(L"Delete %s"), rule->name);
+        wstring_printf(&tui.menu->items[i * 2 + 1].wstr, trw(L"Delete %s"), title);
     }
+    if (route_menu_count) tui_object_info(&tui.menu->details, "rule", route_menu_rules[tui.menu->selected / 2].name);
+    tui_object_hint(tui.menu);
     free(states);
 }
 
@@ -1253,11 +1407,12 @@ static bool routing_rule_key(wint_t ch) {
     int priority = rule->priority + (ch == 'l' || ch == KEY_RIGHT ? 10 : -10);
     priority = MAX(-1000000, MIN(1000000, priority));
     char error[256] = {0};
-    if (route_rule_set_priority(rule->name, priority, NULL, error, sizeof(error)) == 0) {
+    int result = route_rule_set_priority(rule->name, priority, NULL, error, sizeof(error));
+    if (result == 0) {
         rule->priority = priority; update_route_menu();
         snprintf(error, sizeof(error), tr("Rule %s priority set to %d"), rule->name, priority);
     }
-    show_notice(error); return true;
+    if (result < 0) tui_notice_error(error); else show_notice(error); return true;
 }
 
 static char *node_port_pattern(uint32_t node) {
@@ -1267,7 +1422,7 @@ static char *node_port_pattern(uint32_t node) {
 }
 
 void tui_bind_save_routing_batch(union tui_bind_data data) {
-    if (!tui.routing_active) { show_notice(tr("Press r and select source/destination nodes before saving a batch rule")); return; }
+    if (!tui.routing_active) { tui_notice_error(tr("Press r and select source/destination nodes before saving a batch rule")); return; }
     tui_bind_manage_routing_rules((union tui_bind_data){.index = 1});
 }
 
@@ -1280,19 +1435,19 @@ static void on_route_rule_selected(struct tui_menu *menu, struct tui_menu_item *
     }
     tui_bind_cancel_selection((union tui_bind_data){0});
     char error[256] = {0}; int result;
-    if (action == PW_ID_ANY) { show_notice(tr("Press r, select output/input ports, then a to save an automatic routing rule")); return; }
+    if (action == PW_ID_ANY) { tui_notice_error(tr("Press r, select output/input ports, then a to save an automatic routing rule")); return; }
     if (action % 2) result = route_rule_delete(name, error, sizeof(error));
     else result = route_rule_enable(name, !enabled, error, sizeof(error));
     if (!result) snprintf(error, sizeof(error), tr("Rule %s %s; the running engine applies changes automatically"), name,
                           tr(action % 2 ? "deleted" : enabled ? "disabled" : "enabled"));
-    show_notice(error);
+    if (result < 0) tui_notice_error(error); else show_notice(error);
 }
 
 void tui_bind_manage_routing_rules(union tui_bind_data data) {
     if (tui.menu_active || scene_pending || audio_pending.active) return;
     char error[256] = {0}; struct route_rule *rules; unsigned count;
     int result = route_rules_load(&rules, &count, error, sizeof(error));
-    if (result < 0) { if (tui.routing_active) routing_error(error); else show_notice(error); return; }
+    if (result < 0) { if (tui.routing_active) routing_error(error); else tui_notice_error(error); return; }
     if (tui.routing_active) {
         uint32_t output, input;
         if (!routing_selected(&output, &input)) { route_rules_free(rules, count); routing_error(tr("Select an audio output and input port first")); return; }
@@ -1313,7 +1468,7 @@ void tui_bind_manage_routing_rules(union tui_bind_data data) {
         }
         result = route_rule_create_glob(name, source, destination, batch, error, sizeof(error)); free(source); free(destination);
         if (!result) snprintf(error, sizeof(error), tr("Saved rule %s; press r then a to manage automatic routing"), name);
-        routing_error(error); return;
+        if (result < 0) routing_error(error); else show_notice(error); return;
     }
     route_menu_rules = rules; route_menu_count = count; route_menu_active = true;
     tui.menu = tui_menu_create(count ? count * 2 : 1); tui.menu->callback = on_route_rule_selected;
@@ -1325,14 +1480,17 @@ void tui_bind_manage_routing_rules(union tui_bind_data data) {
 
 void tui_bind_manage_scenes(union tui_bind_data data) {
     if (tui.menu_active || tui.routing_active) return;
-    if (scene_pending || audio_pending.active) { show_notice(tr("Wait for the current audio operation to finish")); return; }
+    if (scene_pending || audio_pending.active) { tui_notice_progress(tr("Wait for the current audio operation to finish")); return; }
     int result = scene_list(&scene_names, &scene_count);
-    if (result < 0) { show_notice(strerror(-result)); return; }
+    if (result < 0) { tui_notice_error(strerror(-result)); return; }
     char *startup = scene_startup_get();
-    if (!startup) { scene_list_free(scene_names, scene_count); scene_names = NULL; scene_count = 0; show_notice(tr("Cannot read startup scene selection")); return; }
-    tui.menu = tui_menu_create(2 + scene_count * 3);
+    if (!startup) { scene_list_free(scene_names, scene_count); scene_names = NULL; scene_count = 0; tui_notice_error(tr("Cannot read startup scene selection")); return; }
+    char *backup = scene_backup_filename();
+    bool has_backup = backup && access(backup, R_OK) == 0; free(backup);
+    tui.menu = tui_menu_create(2 + scene_count * 3 + has_backup);
     tui.menu->callback = on_scene_selected;
-    wstring_printf(&tui.menu->header, trw(L"Scenes | startup: %s"), streq(startup, "off") ? tr("off") : startup);
+    wstring_printf(&tui.menu->header, L"%s", tr("Scenes"));
+    wstring_printf(&tui.menu->details, trw(L"Startup scene: %s"), streq(startup, "off") ? tr("off") : startup);
     free(startup);
     wstring_printf(&tui.menu->items[0].wstr, trw(L"Save current setup as a new scene"));
     tui.menu->items[0].data.uint = 0;
@@ -1346,7 +1504,71 @@ void tui_bind_manage_scenes(union tui_bind_data data) {
     }
     wstring_printf(&tui.menu->items[1 + scene_count * 3].wstr, trw(L"Disable startup scene restoration"));
     tui.menu->items[1 + scene_count * 3].data.uint = PW_ID_ANY;
+    if (has_backup) {
+        wstring_printf(&tui.menu->items[2 + scene_count * 3].wstr, L"%s", tr("Restore setup before last load"));
+        tui.menu->items[2 + scene_count * 3].data.uint = PW_ID_ANY - 1;
+    }
     tui_menu_resize(tui.menu, tui.term_width, tui.term_height); tui.menu_active = true;
+}
+
+bool tui_object_context(char *kind, char *name) {
+    if (scene_pending || audio_pending.active) return false;
+    if (tui.menu_active && tui.menu) {
+        unsigned action = tui.menu->items[tui.menu->selected].data.uint;
+        if (tui.menu->callback == on_scene_selected && action >= 1 && action <= scene_count * 3) {
+            strcpy(kind, "scene"); strcpy(name, scene_names[(action - 1) / 3]); return true;
+        }
+        if (route_menu_active && action < route_menu_count * 2) {
+            strcpy(kind, "rule"); strcpy(name, route_menu_rules[action / 2].name); return true;
+        }
+        if (tui.menu->callback != on_audio_selected || action >= PW_ID_ANY - 1) return false;
+        const struct graph_node *node = graph_node_find(action);
+        if (!node || !streq(dict_get(&node->props, "pipemixer.kind"), "bus")) return false;
+        strcpy(kind, "bus"); snprintf(name, 49, "%s", dict_get(&node->props, "pipemixer.group")); return true;
+    }
+    uint32_t id = tui.routing_active ? routing_selected_node(false) : PW_ID_ANY;
+    const struct tui_tab_item *item = tui.tabs[tui.tab_index].focused;
+    if (!tui.routing_active && item && item->type == TUI_TAB_ITEM_TYPE_NODE) id = item->as.node.id;
+    const struct graph_node *node = graph_node_find(id);
+    if (!node || !streq(dict_get(&node->props, "pipemixer.kind"), "bus")) return false;
+    strcpy(kind, "bus"); snprintf(name, 49, "%s", dict_get(&node->props, "pipemixer.group")); return true;
+}
+
+static void refresh_object_menu(bool changed) {
+    static uint64_t token;
+    static unsigned selected;
+    if (!tui.menu_active || !tui.menu) { token = 0; return; }
+    if (!changed && token == tui.menu->token && selected == tui.menu->selected) return;
+    token = tui.menu->token; selected = tui.menu->selected;
+    if (tui.menu->callback == on_scene_selected) {
+        wstring_clear(&tui.menu->header); wstring_appendsz(&tui.menu->header, tr("Scenes"));
+        for (unsigned i = 0; i < scene_count; i++) {
+            char title[512]; labels_title("scene", scene_names[i], title, sizeof(title));
+            const wchar_t *formats[] = {trw(L"Load %s"), trw(L"Delete %s"), trw(L"Restore %s on startup")};
+            for (unsigned j = 0; j < 3; j++) {
+                wstring_clear(&tui.menu->items[1 + i * 3 + j].wstr);
+                wstring_printf(&tui.menu->items[1 + i * 3 + j].wstr, formats[j], title);
+            }
+        }
+        char *startup = scene_startup_get(), title[512];
+        labels_title("scene", startup ?: "off", title, sizeof(title));
+        wstring_clear(&tui.menu->details);
+        wstring_printf(&tui.menu->details, trw(L"Startup scene: %s"), streq(startup, "off") ? tr("off") : title); free(startup);
+        char kind[6], name[49]; if (tui_object_context(kind, name)) tui_object_info(&tui.menu->details, kind, name);
+        tui_menu_controls(tui.menu, "action", NULL); tui_object_hint(tui.menu);
+    } else if (tui.menu->callback == on_audio_selected) {
+        wstring_clear(&tui.menu->header); wstring_appendsz(&tui.menu->header, tr("Audio buses and independent sends"));
+        for (unsigned i = 0; i < tui_menu_count(tui.menu); i++) {
+            const struct graph_node *node = graph_node_find(tui.menu->items[i].data.uint);
+            if (!node || !streq(dict_get(&node->props, "pipemixer.kind"), "bus")) continue;
+            char title[512]; labels_title("bus", dict_get(&node->props, "pipemixer.group"), title, sizeof(title));
+            wstring_clear(&tui.menu->items[i].wstr);
+            wstring_printf(&tui.menu->items[i].wstr, trw(L"Delete %s %s"), tr("bus"), title);
+        }
+        wstring_clear(&tui.menu->details);
+        char kind[6], name[49]; if (tui_object_context(kind, name)) tui_object_info(&tui.menu->details, kind, name);
+        tui_menu_controls(tui.menu, "action", NULL); tui_object_hint(tui.menu);
+    } else if (route_menu_active) update_route_menu();
 }
 
 static void set_effect_value(const struct graph_node *node, const struct graph_control *control, double value) {
@@ -1356,14 +1578,14 @@ static void set_effect_value(const struct graph_node *node, const struct graph_c
     int result = automation_take_control(node->id,control->name);
     if(result>=0)result=graph_set_controls(node->id,names,&value,1);
     DEBUG("effect %u parameter %s -> %.6g: %d", node->id, control->name, value, result);
-    if (result < 0) show_notice(strerror(-result));
+    if (result < 0) tui_notice_error(strerror(-result));
 }
 
-static void on_effect_reset(struct tui_menu *menu, struct tui_menu_item *pick) {
+static void on_effect_edit(struct tui_menu *menu, struct tui_menu_item *pick) {
     const struct graph_node *node = graph_node_find(effect_menu_id);
-    if (!node || pick->data.uint >= node->n_controls) return;
+    if (!node || !streq(effect_menu_serial, dict_get(&node->props, PW_KEY_OBJECT_SERIAL)) || pick->data.uint >= node->n_controls) return;
     const struct graph_control *control = &node->controls[pick->data.uint];
-    set_effect_value(node, control, control->default_value);
+    tui_number_edit_control(node->id, control->name);
 }
 
 static bool effect_editable(const struct graph_node *node, const struct graph_control *control) {
@@ -1374,16 +1596,17 @@ static bool effect_editable(const struct graph_node *node, const struct graph_co
 
 static void open_effect_parameters(uint32_t id) {
     const struct graph_node *node = graph_node_find(id);
-    if (!node) { show_notice(tr("Effect disappeared")); return; }
+    if (!node) { tui_notice_error(tr("Effect disappeared")); return; }
     if (!node->controls_ready) { show_notice(tr("Effect parameters are loading; press e again")); return; }
     unsigned count = 0;
     for (unsigned i = 0; i < node->n_controls; i++) {
         const struct graph_control *c = &node->controls[i];
         if (effect_editable(node, c)) count++;
     }
-    if (!count) { show_notice(tr("This effect has no editable plugin parameters")); return; }
+    if (!count) { tui_notice_error(tr("This effect has no editable plugin parameters")); return; }
     tui.menu = tui_menu_create(count);
-    tui.menu->callback = on_effect_reset;
+    tui.menu->callback = on_effect_edit;
+    tui_menu_attach_node(tui.menu, id);
     count = 0;
     for (unsigned i = 0; i < node->n_controls; i++) {
         const struct graph_control *c = &node->controls[i];
@@ -1391,6 +1614,7 @@ static void open_effect_parameters(uint32_t id) {
             tui.menu->items[count++].data.uint = i;
     }
     effect_menu_id = id;
+    snprintf(effect_menu_serial, sizeof(effect_menu_serial), "%s", dict_get(&node->props, PW_KEY_OBJECT_SERIAL) ?: "");
     tui.menu_active = true;
     tui_menu_resize(tui.menu, tui.term_width, tui.term_height);
     refresh_effect_menu();
@@ -1399,32 +1623,31 @@ static void open_effect_parameters(uint32_t id) {
 static bool effect_key(wint_t key) {
     if (!tui.menu_active || effect_menu_id == PW_ID_ANY) return false;
     const struct graph_node *node = graph_node_find(effect_menu_id);
-    if (!node) return false;
+    if (!node || !streq(effect_menu_serial, dict_get(&node->props, PW_KEY_OBJECT_SERIAL))) {
+        tui_notice_error(tr("Selected object changed; reopen the editor"));
+        tui_bind_cancel_selection((union tui_bind_data){0}); return true;
+    }
     if (key == ' ') {
         const struct graph_control *wet = graph_control_find(node, "wet:Mult");
         const struct graph_control *dry = graph_control_find(node, "dry:Mult");
-        if (!wet || !dry) { show_notice(tr("This custom chain has no wet/dry bypass")); return true; }
+        if (!wet || !dry) { tui_notice_error(tr("This custom chain has no wet/dry bypass")); return true; }
         const char *names[] = {"wet:Mult", "dry:Mult"};
         const double values[] = {wet->value == 0 && dry->value == 1 ? 1 : 0,
                                  wet->value == 0 && dry->value == 1 ? 0 : 1};
         int result=automation_take_control(node->id,names[0]);
         if(result>=0)result=automation_take_control(node->id,names[1]);
         if(result>=0)result=graph_set_controls(node->id,names,values,2);
-        if (result < 0) show_notice(strerror(-result));
+        if (result < 0) tui_notice_error(strerror(-result));
         return true;
     }
-    if (key != 'h' && key != 'l' && key != KEY_LEFT && key != KEY_RIGHT) return false;
+    double direction = tui_parameter_adjustment(key);
+    bool reset = tui_parameter_reset_key(key);
+    if (!direction && !reset) return false;
     unsigned index = tui.menu->items[tui.menu->selected].data.uint;
     if (index >= node->n_controls) return true;
     const struct graph_control *control = &node->controls[index];
-    double step = (control->maximum - control->minimum) / 100;
-    const char *label = strrchr(control->name, ':') + 1;
-    if (streq(label, "Freq")) step = fmax(1, fabs(control->value) * .1);
-    else if (streq(label, "Q")) step = .1;
-    else if (streq(label, "Gain")) step = .5;
-    else if (streq(label, "Mult")) step = .05;
-    if (control->type == SPA_TYPE_Int || control->type == SPA_TYPE_Bool) step = fmax(1, round(step));
-    set_effect_value(node, control, control->value + (key == 'h' || key == KEY_LEFT ? -step : step));
+    double step = tui_parameter_step(node, control);
+    set_effect_value(node, control, reset ? control->default_value : control->value + direction * step);
     return true;
 }
 
@@ -1506,7 +1729,7 @@ void tui_bind_select_profile(union tui_bind_data data) {
     tui.menu = tui_menu_create(d->n_profiles);
     tui.menu->callback = on_profile_selection_done;
     tui.menu->data.uint = d->id;
-
+    tui_menu_attach(tui.menu);
     tui_menu_resize(tui.menu, tui.term_width, tui.term_height);
 
     wstring_printf(&tui.menu->header, trw(L"Select profile for %ls"), d->description.data);
@@ -1560,7 +1783,7 @@ void tui_bind_select_route(union tui_bind_data data) {
     tui.menu = tui_menu_create(d->n_routes);
     tui.menu->callback = on_route_selection_done;
     tui.menu->data.uint = d->id;
-
+    tui_menu_attach(tui.menu);
     tui_menu_resize(tui.menu, tui.term_width, tui.term_height);
 
     wstring_printf(&tui.menu->header, trw(L"Select route for %ls"), d->description.data);
@@ -1582,6 +1805,13 @@ void tui_bind_select_route(union tui_bind_data data) {
 }
 
 void tui_bind_cancel_selection(union tui_bind_data data) {
+    tui_number_close();
+    tui_input_close();
+    if (scene_pending) {
+        scene_job_error(scene_pending, -ECANCELED, "scene loading canceled");
+        tui_notice_progress(tr("Restoring previous scene state..."));
+        return;
+    }
     if (!tui.menu_active) {
         return;
     }
@@ -1594,9 +1824,12 @@ void tui_bind_cancel_selection(union tui_bind_data data) {
     route_rules_free(route_menu_rules, route_menu_count); route_menu_rules = NULL; route_menu_count = 0; route_menu_active = false;
     monitor_ui_cancel();
     effect_ui_cancel();
+    scene_ui_cancel();
     diagnostic_ui_cancel();
+    maintenance_ui_cancel();
     recording_ui_cancel();
     automation_ui_cancel();
+    automation_editor_cancel();
 
     redraw_current_tab();
 }
@@ -1611,7 +1844,9 @@ void tui_bind_confirm_selection(union tui_bind_data data) {
 }
 
 void tui_bind_quit_or_cancel_selection(union tui_bind_data data) {
-    if (tui.menu_active) {
+    if (scene_pending) {
+        tui_bind_cancel_selection(data);
+    } else if (tui.menu_active) {
         tui_bind_cancel_selection(data);
     } else if (tui.routing_active) {
         tui_bind_toggle_routing(data);
@@ -1621,7 +1856,14 @@ void tui_bind_quit_or_cancel_selection(union tui_bind_data data) {
 }
 
 void tui_bind_quit(union tui_bind_data data) {
-    if(recording_ui_quit()||automation_ui_quit())return;
+    if (automation_editor_active()) { automation_editor_request_quit(); return; }
+    if (scene_pending) {
+        scene_quit_pending = true;
+        scene_job_error(scene_pending, -ECANCELED, "scene loading interrupted by exit");
+        tui_notice_progress(tr("Restoring previous scene state before exit..."));
+        return;
+    }
+    if(recording_ui_quit()||automation_ui_quit()||maintenance_ui_quit())return;
     if(effect_ui_quit())return;
     pw_main_loop_quit(main_loop);
 }
@@ -1770,7 +2012,7 @@ static void on_node_mute(struct node *node, bool muted, void *data) {
 
     d->muted = muted;
 
-    tui_tab_item_draw(item, TUI_TAB_ITEM_DRAW_CHANNELS | TUI_TAB_ITEM_DRAW_DECORATIONS
+    tui_tab_item_draw(item, TUI_TAB_ITEM_DRAW_DESCRIPTION | TUI_TAB_ITEM_DRAW_CHANNELS | TUI_TAB_ITEM_DRAW_DECORATIONS
                             | TUI_TAB_ITEM_DRAW_PEAK);
     trigger_update();
 }
@@ -1822,11 +2064,23 @@ static void on_node_routes(struct node *node,
     trigger_update();
 }
 
+static void on_node_channels(struct node *node, const char *channel_names[],
+                             unsigned channel_count, void *data);
+
 static void on_node_volume(struct node *node,
                            const float channel_volumes[], unsigned channel_count,
                            void *data) {
     struct tui_tab_item *item = data;
     struct tui_tab_item_node_data *d = &item->as.node;
+
+    /* Deferred events read the node's latest Props. An older queued volume
+     * event can therefore observe a new channel count before its channels
+     * event updates the UI, notably while a native stream negotiates Format. */
+    if (d->n_channels != channel_count) {
+        const struct param_props *props = node_get_params(node);
+        if (!props || props->n_channels != channel_count) return;
+        on_node_channels(node, props->channel_names, channel_count, data);
+    }
 
     for (unsigned i = 0; i < channel_count; i++) {
         d->channels[i].volume = channel_volumes[i];
@@ -1845,7 +2099,10 @@ static void on_node_channels(struct node *node,
     if (d->n_channels != channel_count) {
         stop_node_meter(item);
     }
+    unsigned previous_count = d->n_channels;
+    for (unsigned i = 0; i < previous_count; i++) free(d->channels[i].name);
     d->n_channels = channel_count;
+    d->channels_pending = false;
     d->channels = xreallocarray(d->channels, d->n_channels, sizeof(d->channels[0]));
     if (d->n_channels == 0) {
         d->focused_channel = 0;
@@ -1854,7 +2111,8 @@ static void on_node_channels(struct node *node,
     }
 
     for (unsigned i = 0; i < channel_count; i++) {
-        d->channels[i].name = channel_names[i];
+        d->channels[i].name = xstrdup(channel_names[i]);
+        if (i >= previous_count) d->channels[i].volume = 0;
     }
 
     tui_tab_item_resize(item, d->n_channels + 3 + (bool)d->n_routes);
@@ -1871,13 +2129,15 @@ static void on_node_props(struct node *node, const struct dict *props, void *dat
     struct tui_tab_item_node_data *d = &item->as.node;
 
     wstring_clear(&d->info);
+    const char *display = labels_node_display(props);
+    if (display) wstring_printf(&d->info, L"%s (%s) | ", display, dict_get(props, "pipemixer.group"));
     format_render(config.node_format, props, &d->info);
 
     const char *node_description = dict_get(props, "node.description");
     const char *node_name = dict_get(props, "node.name");
 
     wstring_clear(&d->description);
-    wstring_printf(&d->description, L"%s", node_description ?: node_name);
+    wstring_printf(&d->description, L"%s", display ?: node_description ?: node_name);
 
     start_node_meter(item);
     tui_tab_item_draw(item, TUI_TAB_ITEM_DRAW_DESCRIPTION);
@@ -1892,6 +2152,14 @@ static void on_node_removed(struct node *node, void *data) {
 
     stop_node_meter(item);
     event_hook_release(item->hook);
+    item->hook = NULL;
+    if (effect_ui_replacing(node_properties(node))) {
+        /* Keep this slot, focus and cached labels during our own chain edit.
+         * A normal unplug/recreation still follows the usual removal path. */
+        d->replacing = d->channels_pending = true;
+        trigger_update();
+        return;
+    }
     node_unref(&item->as.node.node);
 
     tui_tab_item_resize(item, 0);
@@ -1911,9 +2179,18 @@ static void on_node_removed(struct node *node, void *data) {
         wstring_free(&d->routes[i].description);
     }
     free(d->routes);
+    for (unsigned i = 0; i < d->n_channels; i++) free(d->channels[i].name);
     free(d->channels);
 
     free(item);
+}
+
+void tui_finish_effect_replacements(void) {
+    FOR_EACH_TAB(i) LIST_FOREACH(elem, &tui.tabs[i].items) {
+        struct tui_tab_item *item = CONTAINER_OF(elem, struct tui_tab_item, link);
+        if (item->type == TUI_TAB_ITEM_TYPE_NODE && item->as.node.replacing)
+            on_node_removed(item->as.node.node, item);
+    }
 }
 
 static const struct node_events node_events = {
@@ -1966,6 +2243,26 @@ static void on_pipewire_node(struct node *node, void *_) {
         return;
     }
 
+    const char *name = dict_get(node_properties(node), PW_KEY_NODE_NAME);
+    LIST_FOREACH(elem, &tui.tabs[tab_index].items) {
+        struct tui_tab_item *item = CONTAINER_OF(elem, struct tui_tab_item, link);
+        if (item->type != TUI_TAB_ITEM_TYPE_NODE || !item->as.node.replacing
+            || !effect_ui_replacing(node_properties(item->as.node.node))
+            || !name || !streq(name, dict_get(node_properties(item->as.node.node), PW_KEY_NODE_NAME))) continue;
+        /* Rebind only the logical endpoint intentionally replaced by this job.
+         * Its screen slot and cached channel values survive the ID change. */
+        if (tui.menu_active && !tui.menu->anchor.routing
+            && streq(tui.menu->anchor.serial, item_serial(item)))
+            snprintf(tui.menu->anchor.serial, sizeof(tui.menu->anchor.serial), "%s", node_meter_target(node));
+        node_unref(&item->as.node.node);
+        item->as.node.node = node_ref(node);
+        item->as.node.id = node_id(node);
+        item->as.node.replacing = false;
+        item->hook = node_add_listener(node, &node_events, item);
+        redraw_current_tab(); trigger_update();
+        return;
+    }
+
     struct tui_tab_item *new_item = xmalloc(sizeof(*new_item));
     *new_item = (struct tui_tab_item){
         .tab_index = tab_index,
@@ -1976,11 +2273,10 @@ static void on_pipewire_node(struct node *node, void *_) {
         }
     };
 
-    new_item->hook = node_add_listener(node, &node_events, new_item);
-
     int new_item_height = new_item->as.node.n_channels + 3;
     list_insert_after(&tui.tabs[tab_index].items, &new_item->link);
     tui_tab_item_resize(new_item, new_item_height);
+    new_item->hook = node_add_listener(node, &node_events, new_item);
 
     if (tui.tabs[tab_index].focused == NULL || !tui.tabs[tab_index].user_changed_focus) {
         tui_tab_item_focus(new_item, false, false);
@@ -1996,8 +2292,9 @@ static void on_pipewire_graph(void *data) {
 }
 
 static void on_pipewire_error(int code, const char *message, void *data) {
+    if (scene_job_error(scene_pending, code, message)) { trigger_update(); return; }
     if (tui.routing_active) { routing_error(message); trigger_update(); }
-    else if (effect_menu_id != PW_ID_ANY || effect_ui_active()) { show_notice(message); trigger_update(); }
+    else { tui_notice_error(message); trigger_update(); }
 }
 
 static const struct pipewire_events pipewire_events = {
@@ -2014,25 +2311,22 @@ static void mouse_scroll_current_tab(int direction) {
         const struct tui_tab_item *item = CONTAINER_OF(elem, struct tui_tab_item, link);
         bottom = MAX(bottom, item->pos + item->height);
     }
-    const int visible = MAX(0, tui.term_height - 1);
+    const int visible = tui_content_height();
     const int max_scroll = MAX(0, bottom - visible);
     tab->scroll_pos = MAX(0, MIN(max_scroll, tab->scroll_pos + direction * 3));
 }
 
 static void mouse_select_tab(int x) {
-    int start = 0;
     FOR_EACH_TAB(i) {
-        const int end = start + tui_text_width(tui_tab_name(tui.tabs[i].type)) + 3;
-        if (x >= start && x < end) {
+        if (tab_x[i] >= 0 && x >= tab_x[i] && x < tab_end[i]) {
             tui_bind_set_tab_index((union tui_bind_data){ .index = i });
             return;
         }
-        start = end;
     }
 }
 
 static struct tui_tab_item *mouse_item_at(int y) {
-    if (y < 1 || y >= tui.term_height) return NULL;
+    if (y < 1 || y > tui_content_height()) return NULL;
     const struct tui_tab *tab = &tui.tabs[tui.tab_index];
     const int pad_y = tab->scroll_pos + y - 1;
     LIST_FOREACH(elem, &tab->items) {
@@ -2043,6 +2337,7 @@ static struct tui_tab_item *mouse_item_at(int y) {
 }
 
 static void mouse_node_click(struct tui_tab_item *item, int x, int line, mmask_t button) {
+    if (item->as.node.replacing) return;
     struct tui_tab_item_node_data *d = &item->as.node;
     const enum media_class media_class = node_media_class(d->node);
     tui_tab_item_focus(item, true, true);
@@ -2075,7 +2370,7 @@ static void mouse_node_click(struct tui_tab_item *item, int x, int line, mmask_t
             const float volume = fmaxf(config.volume_min,
                                        fminf(config.volume_max, 1.5f * fraction));
             int result=automation_take_control(node_id(d->node),NULL);
-            if(result<0)show_notice(strerror(-result));
+            if(result<0)tui_notice_error(strerror(-result));
             else node_change_volume(d->node,true,volume,d->unlocked_channels?channel:ALL_CHANNELS);
         } else if (x >= layout.volume_area_start + 6
                    && x < layout.volume_area_start + 9) {
@@ -2104,12 +2399,19 @@ static void on_mouse_event(const MEVENT *event) {
     if (event->x < 0 || event->x >= tui.term_width
         || event->y < 0 || event->y >= tui.term_height) return;
 
+    if (tui.term_height >= 7 && tui_inspect_sidebar_mouse(event)) return;
+    if (tui_input_active()) { tui_input_mouse(event); return; }
+    if (tui_number_active()) { tui_number_mouse(event); return; }
+    if (automation_editor_active() && (event->bstate & BUTTON3_PRESSED)) { automation_editor_back(); return; }
+    if (tui.term_height < 7 || tui.term_width < 20) return;
+    if (event->y > tui_content_height()) return;
     if (tui.routing_active && !tui.menu_active && event->y > 0) {
-        routing_mouse(event);
+        if (event->x < tui_content_width()) routing_mouse(event);
         return;
     }
 
     if (event->bstate & (BUTTON4_PRESSED | BUTTON5_PRESSED)) {
+        menu_click.token = 0;
         const int direction = event->bstate & BUTTON4_PRESSED ? -1 : 1;
         if (tui.menu_active) {
             tui_menu_change_focus(tui.menu, direction);
@@ -2121,6 +2423,7 @@ static void on_mouse_event(const MEVENT *event) {
 
     if (tui.menu_active) {
         if (event->bstate & BUTTON3_PRESSED) {
+            menu_click.token = 0;
             tui_bind_cancel_selection((union tui_bind_data){0});
             return;
         }
@@ -2131,11 +2434,22 @@ static void on_mouse_event(const MEVENT *event) {
         if (event->x > menu->x && event->x < menu->x + menu->w - 1
             && row >= 0 && row < visible) {
             const unsigned index = tui_menu_first_visible(menu) + (unsigned)row;
-            if (index < menu->n_items) {
+            if (index < tui_menu_count(menu)) {
+                uint64_t now = diagnostics_now_ns();
+                bool twice = menu_click.token == menu->token && menu_click.index == index
+                    && menu_click.x == event->x && menu_click.y == event->y
+                    && now - menu_click.time <= 450000000ull;
                 tui.menu->selected = index;
-                tui_bind_confirm_selection((union tui_bind_data){0});
+                if (twice) {
+                    menu_click.token = 0;
+                    tui_bind_confirm_selection((union tui_bind_data){0});
+                } else {
+                    menu_click.token = menu->token; menu_click.index = index;
+                    menu_click.x = event->x; menu_click.y = event->y; menu_click.time = now;
+                }
             }
         } else {
+            menu_click.token = 0;
             tui_bind_cancel_selection((union tui_bind_data){0});
             if (event->y == 0) mouse_select_tab(event->x);
         }
@@ -2146,6 +2460,7 @@ static void on_mouse_event(const MEVENT *event) {
         if (event->bstate & BUTTON1_PRESSED) mouse_select_tab(event->x);
         return;
     }
+    if (event->x >= tui_content_width()) return;
     if (!(event->bstate & (BUTTON1_PRESSED | BUTTON2_PRESSED | BUTTON3_PRESSED))) return;
     struct tui_tab_item *item = mouse_item_at(event->y);
     if (!item) return;
@@ -2172,32 +2487,72 @@ static void on_stdin_ready(void *_, int _, uint32_t _) {
     int status;
     while (errno = 0, (status = wget_wch(stdscr, &ch)) != ERR || errno == EINTR) {
         if (status == ERR) continue;
-        if (ch == KEY_MOUSE) {
+        if (status == KEY_CODE_YES && ch == KEY_MOUSE) {
             if (!scene_pending) dispatch_mouse_events();
+            else { MEVENT ignored; while (getmouse(&ignored) == OK) {} }
             trigger_update();
             continue;
         }
+        menu_click.token = 0;
+        routing_reset_click();
+        if (tui_input_key(ch, status == KEY_CODE_YES)) { trigger_update(); continue; }
         struct tui_bind *language_bind = map_get(&config.binds, ch);
         if (language_bind && language_bind->func == tui_bind_toggle_language) {
             language_bind->func(language_bind->data);
             trigger_update();
             continue;
         }
+        if (language_bind && language_bind->func == tui_bind_show_help
+            && !(ch == '?' && tui.routing_active && routing_is_searching())) {
+            language_bind->func(language_bind->data);
+            trigger_update();
+            continue;
+        }
+        if (language_bind && (language_bind->func == tui_bind_show_details
+            || language_bind->func == tui_bind_show_notices)) {
+            language_bind->func(language_bind->data); trigger_update(); continue;
+        }
+        if ((tui.term_height < 7 || tui.term_width < 20) && ch != KEY_RESIZE) {
+            if (automation_editor_active() && (ch == 27 || (language_bind && language_bind->func == tui_bind_cancel_selection)) && tui_number_active()) tui_number_close();
+            else if (automation_editor_active() && automation_editor_key(ch)) {}
+            else if (language_bind && (language_bind->func == tui_bind_quit || language_bind->func == tui_bind_cancel_selection
+                || language_bind->func == tui_bind_quit_or_cancel_selection)) language_bind->func(language_bind->data);
+            trigger_update(); continue;
+        }
+        if (tui_number_key(ch)) { trigger_update(); continue; }
+        if (tui_inspect_sidebar_key(ch)) { trigger_update(); continue; }
         if (ch == KEY_RESIZE) {
             WARN("KEY_RESIZE %s (%d)", key_name_from_key_code(ch), ch);
+        }
+
+        /* Hold all audio editing paths, including the matrix's direct key
+         * handlers, while the scene lock protects a load or its rollback. */
+        if (scene_pending && ch != KEY_RESIZE) {
+            struct tui_bind *pending_bind = map_get(&config.binds, ch);
+            if (pending_bind && (pending_bind->func == tui_bind_quit
+                || pending_bind->func == tui_bind_quit_or_cancel_selection || pending_bind->func == tui_bind_cancel_selection
+                || pending_bind->func == tui_bind_change_focus || pending_bind->func == tui_bind_set_tab
+                || pending_bind->func == tui_bind_set_tab_index || pending_bind->func == tui_bind_change_tab)) {
+                pending_bind->func(pending_bind->data); trigger_update();
+            }
+            continue;
+        }
+
+        if (tui.menu_active && !map_get(&config.binds, ch) && (ch == KEY_PPAGE || ch == KEY_NPAGE)) {
+            tui_menu_page(tui.menu, ch == KEY_PPAGE ? -1 : 1); trigger_update(); continue;
         }
 
         if (tui.routing_active && !tui.menu_active && routing_key(ch, status == KEY_CODE_YES)) {
             trigger_update();
             continue;
         }
-        if (automation_ui_key(ch) || recording_ui_key(ch) || effect_ui_key(ch) || routing_rule_key(ch) || effect_key(ch)) {
+        if (scene_ui_key(ch) || automation_editor_key(ch) || automation_ui_key(ch) || recording_ui_key(ch) || diagnostic_ui_key(ch) || maintenance_ui_key(ch) || effect_ui_key(ch) || routing_rule_key(ch) || effect_key(ch)) {
             trigger_update();
             continue;
         }
 
         struct tui_bind *bind = map_get(&config.binds, ch);
-        if (scene_pending && bind && bind->func != tui_bind_quit
+        if (scene_pending && bind && bind->func != tui_bind_quit && bind->func != tui_bind_cancel_selection
             && bind->func != tui_bind_quit_or_cancel_selection && bind->func != tui_bind_change_focus
             && bind->func != tui_bind_set_tab && bind->func != tui_bind_set_tab_index
             && bind->func != tui_bind_change_tab) continue;
@@ -2208,6 +2563,7 @@ static void on_stdin_ready(void *_, int _, uint32_t _) {
             && bind->func != tui_bind_manage_recording
             && bind->func != tui_bind_manage_routing_rules
             && bind->func != tui_bind_save_routing_batch
+            && bind->func != tui_bind_edit_display_name && bind->func != tui_bind_edit_note
             && bind->func != tui_bind_manage_monitors && bind->func != tui_bind_monitor_solo
             && bind->func != tui_bind_monitor_listen && bind->func != tui_bind_monitor_clear_solo
             && bind->func != tui_bind_quit_or_cancel_selection
@@ -2222,6 +2578,19 @@ static void on_stdin_ready(void *_, int _, uint32_t _) {
     }
 }
 
+void tui_relayout(void) {
+    if (tui.tabs[tui.tab_index].focused)
+        tui_tab_item_ensure_visible(tui.tabs[tui.tab_index].focused);
+    redraw_current_tab();
+    redraw_status_bar();
+    if (tui.menu_active) {
+        update_menu_anchor(tui.menu);
+        tui_menu_resize(tui.menu, tui.term_width, tui.term_height);
+    }
+    clearok(curscr, TRUE);
+    trigger_update();
+}
+
 static void on_resize_triggered(void *_, uint64_t _) {
     tui.resize_triggered = false;
 
@@ -2231,7 +2600,17 @@ static void on_resize_triggered(void *_, uint64_t _) {
         return;
     }
 
+    /* A 1x1 terminal can invalidate a window whose origin is below row zero.
+     * Recreate the matrix after resizing, keeping its logical selection. */
+    routing_invalidate_window();
     resize_term(winsize.ws_row, winsize.ws_col);
+    /* Consume stdscr's resize damage before wget_wch can refresh its blank
+     * contents over the independently drawn tabs and dialogs. */
+    wnoutrefresh(stdscr);
+    clearok(stdscr, FALSE);
+    /* A terminal can discard/reflow cells while shrinking. Repaint the full
+     * composed frame instead of trusting the old physical-screen cache. */
+    clearok(curscr, TRUE);
     tui.term_height = getmaxy(stdscr);
     tui.term_width = getmaxx(stdscr);
     DEBUG("new window dimensions %d lines %d columns", tui.term_height, tui.term_width);
@@ -2239,31 +2618,28 @@ static void on_resize_triggered(void *_, uint64_t _) {
     tui.pad_win = tui_set_pad_size(tui.pad_win,
                                    AT_LEAST, tui.term_height,
                                    EXACTLY, tui.term_width);
-    if (tui.tabs[tui.tab_index].focused != NULL) {
-        tui_tab_item_ensure_visible(tui.tabs[tui.tab_index].focused);
-    }
-
     if (tui.bar_win != NULL) {
         delwin(tui.bar_win);
     }
     tui.bar_win = newwin(1, tui.term_width, 0, 0);
 
-    redraw_current_tab();
-    redraw_status_bar();
-
-    if (tui.menu_active) {
-        tui_menu_resize(tui.menu, tui.term_width, tui.term_height);
-    }
+    tui_relayout();
 }
 
 static void on_peak_timer(void *_, uint64_t _) {
     bool changed = false;
+    if (labels_refresh()) { labels_menu_dirty = labels_nodes_dirty = true; changed = true; }
+    if (tui_notices_poll()) changed = true;
     if (diagnostic_ui_poll()) changed = true;
+    if (maintenance_ui_poll()) changed = true;
     if (recording_ui_poll()) changed = true;
     if (automation_ui_poll()) changed = true;
+    if (automation_editor_poll()) changed = true;
     if(effect_ui_poll())changed=true;
+    if (scene_ui_poll()) changed = true;
     if (monitor_ui_poll()) changed = true;
-    if (tui.routing_active && routing_poll()) changed = true;
+    if (tui_status_poll()) changed = true;
+    if (routing_poll()) changed = true;
     if (route_menu_active && route_menu_tick != time(NULL)) {
         route_menu_tick = time(NULL); update_route_menu(); changed = true;
     }
@@ -2271,17 +2647,31 @@ static void on_peak_timer(void *_, uint64_t _) {
     if (scene_pending) {
         char error[256] = {0};
         int result = scene_step(scene_pending, error, sizeof(error));
-        if (result == -EAGAIN && time(NULL) >= scene_deadline) {
-            result = -ETIMEDOUT; snprintf(error, sizeof(error), tr("Scene loading timed out"));
+        if (result == -EAGAIN && time(NULL) >= scene_deadline && !scene_job_restoring(scene_pending)) {
+            scene_job_error(scene_pending, -ETIMEDOUT, "scene loading timed out");
+        }
+        if (result == -EAGAIN) {
+            char progress[256]; snprintf(progress, sizeof(progress), tr("Loading scene: %s"), tr(scene_job_stage(scene_pending)));
+            tui_notice_progress(progress); changed = true;
         }
         if (result != -EAGAIN) {
+            if (result < 0 && scene_job_restoring(scene_pending)) {
+                if (scene_job_restore_failures(scene_pending)) {
+                    char failure[256]; snprintf(failure, sizeof(failure), "%s", scene_job_failure(scene_pending));
+                    snprintf(error, sizeof(error), tr("Rollback incomplete (%u issues); backup retained: %s | %s"),
+                        scene_job_restore_failures(scene_pending), failure, scene_job_restore_detail(scene_pending));
+                } else snprintf(error, sizeof(error), tr("Scene load failed; previous state restored: %s"), scene_job_failure(scene_pending));
+            }
             scene_job_free(scene_pending, result < 0); scene_pending = NULL;
-            show_notice(result < 0 ? (error[0] ? error : strerror(-result)) : tr("Scene loaded")); changed = true;
+            if (result < 0) tui_notice_error(error[0] ? error : strerror(-result));
+            else show_notice(tr("Scene loaded"));
+            if (scene_quit_pending) { scene_quit_pending = false; tui_bind_quit((union tui_bind_data){0}); }
+            changed = true;
         }
     }
     if (audio_pending.active) {
         if (managed_child_status(audio_pending.pid) != -EAGAIN) {
-            show_notice(tr("Audio worker stopped; inspect its log in XDG_RUNTIME_DIR"));
+            tui_notice_error(tr("Audio worker stopped; inspect its log in XDG_RUNTIME_DIR"));
             audio_pending.active = false; changed = true;
         } else if (managed_child_ready(audio_pending.pid) && managed_ready(audio_pending.kind, audio_pending.name)) {
             char message[256];
@@ -2291,12 +2681,12 @@ static void on_peak_timer(void *_, uint64_t _) {
             show_notice(message); audio_pending.active = false; changed = true;
         } else if (time(NULL) >= audio_pending.deadline) {
             managed_cancel(audio_pending.pid);
-            show_notice(tr("Audio path creation timed out"));
+            tui_notice_error(tr("Audio path creation timed out"));
             audio_pending.active = false; changed = true;
+        } else {
+            tui_notice_progress(tr(managed_child_ready(audio_pending.pid) ? "Creating audio path: waiting for ports" : "Creating audio path: starting worker"));
+            changed = true;
         }
-    }
-    if (notice[0] && time(NULL) >= notice_until) {
-        notice[0] = '\0'; touchwin(tui.pad_win); changed = true;
     }
     const struct tui_tab *tab = &tui.tabs[tui.tab_index];
 
@@ -2317,30 +2707,48 @@ static void on_peak_timer(void *_, uint64_t _) {
 /* Coalesce pad changes and let ncurses handle terminal damage tracking. */
 static void on_update_triggered(void *_, uint64_t _) {
     tui.update_triggered = false;
+    bool labels_changed = labels_refresh() || labels_nodes_dirty; labels_nodes_dirty = false;
+    if (labels_changed) {
+        FOR_EACH_TAB(i) LIST_FOREACH(elem, &tui.tabs[i].items) {
+            struct tui_tab_item *item = CONTAINER_OF(elem, struct tui_tab_item, link);
+            if (item->type == TUI_TAB_ITEM_TYPE_NODE && item->as.node.node)
+                on_node_props(item->as.node.node, node_properties(item->as.node.node), item);
+        }
+        routing_labels_changed();
+    }
+    refresh_object_menu(labels_changed || labels_menu_dirty); labels_menu_dirty = false;
     refresh_effect_menu();
+    if (tui.menu_active) {
+        update_menu_anchor(tui.menu);
+        tui_menu_resize(tui.menu, tui.term_width, tui.term_height);
+    }
+    if (tui.term_height < 7 || tui.term_width < 20) {
+        werase(stdscr);
+        tui_write_text(stdscr, MIN(1, tui.term_height - 1), 0, tr("Resize terminal"), tui.term_width);
+        wnoutrefresh(stdscr); doupdate(); return;
+    }
 
     pnoutrefresh(tui.pad_win,
                  tui.tabs[tui.tab_index].scroll_pos, 0,
                  1, 0,
-                 tui.term_height - 1, tui.term_width - 1);
+                 MIN(tui.term_height - 1, tui_content_height()), tui.term_width - 1);
 
     wnoutrefresh(tui.bar_win);
 
-    if (tui.routing_active) routing_draw(tui.term_height, tui.term_width);
+    if (tui.routing_active) routing_draw(tui_content_height() + 1, tui_content_width());
+
+    tui_input_format();
+    tui_inspect_sidebar();
 
     if (tui.menu_active) {
+        if (!tui.menu->hint.len) tui_menu_controls(tui.menu, "confirm", NULL);
         tui_menu_draw(tui.menu);
     }
 
-    if (notice[0]) {
-        if (!notice_win) notice_win = newwin(1, tui.term_width, tui.term_height - 1, 0);
-        else { wresize(notice_win, 1, tui.term_width); mvwin(notice_win, tui.term_height - 1, 0); }
-        if (notice_win) {
-            werase(notice_win);
-            tui_write_text(notice_win, 0, 0, notice, MAX(0, tui.term_width - 1));
-            wnoutrefresh(notice_win);
-        }
-    }
+    tui_number_draw();
+    tui_input_draw();
+    tui_footer_draw();
+    tui_notices_draw();
 
     doupdate();
 }
@@ -2433,18 +2841,24 @@ bool tui_init(void) {
 }
 
 void tui_cleanup(void) {
+    tui_footer_cleanup();
+    tui_status_cleanup();
     diagnostic_ui_cancel();
+    maintenance_ui_cleanup();
     recording_ui_cleanup();
     automation_ui_cleanup();
+    automation_editor_cancel();
     effect_ui_cleanup();
     monitor_ui_cleanup();
     scene_job_free(scene_pending, true); scene_pending = NULL;
+    scene_ui_cancel();
     scene_list_free(scene_names, scene_count); scene_names = NULL; scene_count = 0;
     route_rules_free(route_menu_rules, route_menu_count); route_menu_rules = NULL; route_menu_count = 0; route_menu_active = false;
     if (tui.menu_active) { tui_menu_free(tui.menu); tui.menu_active = false; tui.menu = NULL; }
     if (audio_pending.active) managed_cancel(audio_pending.pid);
     managed_cleanup();
-    if (notice_win) { delwin(notice_win); notice_win = NULL; }
+    tui_number_close(); tui_notices_cleanup(); tui_inspect_cleanup();
+    tui_input_close(); labels_cleanup();
     routing_cleanup();
     if (!tui.tabs) {
         return;
