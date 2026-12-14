@@ -235,6 +235,12 @@ bool pipewire_set_default(enum default_metadata_key key, const char *value) {
     return result >= 0;
 }
 
+bool pipewire_clear_default(enum default_metadata_key key) {
+    return key < DEFAULT_METADATA_KEY_COUNT && pipewire_default_available()
+        && pw_metadata_set_property(pw.default_metadata.pw_metadata, 0,
+                                    default_metadata_key_str(key), NULL, NULL) >= 0;
+}
+
 bool pipewire_set_stream_target(uint32_t stream_id, uint32_t target_id) {
     struct node *stream = map_get(&pw.nodes, stream_id);
     if (!pw.default_metadata.pw_metadata || !stream) return false;
@@ -386,6 +392,7 @@ static void on_registry_global(void *data, uint32_t id, uint32_t permissions,
         const char *name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
         const char *suffix;
         if (streq(spa_dict_lookup(props, "pipemixer.internal"), "true")
+            || (name && cut_prefix(name, PIPEMIXER_INTERNAL_NODE_PREFIX, &suffix))
             || streq(spa_dict_lookup(props, PEAK_METER_NODE_PROPERTY), "true")
             || (name && cut_prefix(name, PEAK_METER_NODE_PREFIX, &suffix))) {
             return;
@@ -411,7 +418,7 @@ static void on_registry_global(void *data, uint32_t id, uint32_t permissions,
 
         struct pw_node *pw_node = pw_registry_bind(pw.registry, id, type, PW_VERSION_NODE, 0);
         struct node *node = node_create(pw_node, id, media_class_value,
-                                        spa_dict_lookup(props, PW_KEY_OBJECT_SERIAL));
+                                        spa_dict_lookup(props, PW_KEY_OBJECT_SERIAL), props);
         map_insert(&pw.nodes, id, node);
         emit_node(node, NULL);
     } else if (streq(type, PW_TYPE_INTERFACE_Device)) {

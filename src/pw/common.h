@@ -24,6 +24,7 @@ struct node *node_lookup(pw_id_t id);
 struct device *device_lookup(pw_id_t id);
 
 bool pipewire_set_default(enum default_metadata_key key, const char *value);
+bool pipewire_clear_default(enum default_metadata_key key);
 bool pipewire_default_available(void);
 const char *pipewire_get_default(enum default_metadata_key key);
 int pipewire_sync(void);

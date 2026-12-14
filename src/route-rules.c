@@ -19,6 +19,7 @@
 #include <spa/utils/json.h>
 
 #include "route-rules.h"
+#include "labels.h"
 #include "monitor.h"
 #include "scene.h"
 #include "eventloop.h"
@@ -26,6 +27,7 @@
 #include "pw/graph.h"
 #include "pw/managed.h"
 #include "utils.h"
+#include "config-store.h"
 #include "xmalloc.h"
 
 #define RULE_LIMIT 256
@@ -260,6 +262,7 @@ done:
     free(path); free(temporary); return result;
 }
 int route_rule_create_config(const struct route_rule *rule, char *error, size_t size) {
+    CONFIG_WRITE_GUARD();
     const char *name = rule->name;
     if (!managed_valid_name(name) || !route_rule_valid_endpoint(rule->output) || !route_rule_valid_endpoint(rule->input)
         || (rule->group && *rule->group && !managed_valid_name(rule->group)) || rule->priority < -1000000 || rule->priority > 1000000 || !valid_fallbacks(rule))
@@ -281,6 +284,7 @@ int route_rule_create(const char *name, const char *output, const char *input, c
     return route_rule_create_glob(name, output, input, false, error, size);
 }
 int route_rule_enable(const char *name, bool enabled, char *error, size_t size) {
+    CONFIG_WRITE_GUARD();
     int lock = write_lock(); if (lock < 0) return fail(error, size, -lock, "cannot lock routing rules");
     struct route_rule rule = {0}; int result = read_rule(name, &rule, error, size);
     if (!result) { rule.enabled = enabled; result = write_rule(&rule, false); }
@@ -289,6 +293,7 @@ int route_rule_enable(const char *name, bool enabled, char *error, size_t size) 
     return result;
 }
 int route_rule_set_priority(const char *name, int priority, const char *group, char *error, size_t size) {
+    CONFIG_WRITE_GUARD();
     if (priority < -1000000 || priority > 1000000 || (group && !managed_valid_name(group)))
         return fail(error, size, EINVAL, "use priority -1000000..1000000 and a valid group name");
     int lock = write_lock(); if (lock < 0) return fail(error, size, -lock, "cannot lock routing rules");
@@ -303,6 +308,7 @@ int route_rule_set_priority(const char *name, int priority, const char *group, c
     return result;
 }
 int route_rule_set_fallbacks(const char *name, const char *const *fallbacks, unsigned count, int delay, char *error, size_t size) {
+    CONFIG_WRITE_GUARD();
     if (count > ROUTE_FALLBACK_LIMIT || delay < -1 || delay > 60000) return fail(error, size, EINVAL, "invalid fallback count or switch delay");
     int lock = write_lock(); if (lock < 0) return fail(error, size, -lock, "cannot lock routing rules");
     struct route_rule rule = {0}; int result = read_rule(name, &rule, error, size);
@@ -320,10 +326,12 @@ int route_rule_set_fallbacks(const char *name, const char *const *fallbacks, uns
     return result;
 }
 int route_rule_delete(const char *name, char *error, size_t size) {
+    CONFIG_WRITE_GUARD();
     char *path = filename(name); if (!path) return fail(error, size, errno, "invalid rule name");
     int lock = write_lock(); if (lock < 0) { free(path); return fail(error, size, -lock, "cannot lock routing rules"); }
     int result = unlink(path) < 0 && errno != ENOENT ? -errno : 0;
     free(path); if (!result) result = directory_sync(); close(lock);
+    if (!result) result = labels_remove("rule", name);
     if (result < 0) fail(error, size, -result, "cannot delete rule: %s", strerror(-result));
     return result;
 }
@@ -601,10 +609,34 @@ void route_rules_observe(const struct route_rule *rules, unsigned count, struct 
     free_plans(plans, count);
     free(context.scope);
 }
+int route_rules_pairs(const struct route_rule *rules, unsigned count, struct route_rule_pair **pairs, unsigned *n_pairs) {
+    *pairs = NULL; *n_pairs = 0;
+    struct planner_context context = {.scope = route_rules_scope(), .now = milliseconds()};
+    if (!context.scope) return -errno;
+    struct rule_plan *plans = build_plans(rules, count, &context);
+    unsigned total = 0;
+    for (unsigned i = 0; i < count; i++) total += plans[i].count;
+    struct route_rule_pair *flat = xcalloc(total ?: 1, sizeof(*flat));
+    for (unsigned i = 0; i < count; i++) for (unsigned p = 0; p < plans[i].count; p++) {
+        const struct route_pair *pair = &plans[i].pairs[p];
+        flat[(*n_pairs)++] = (struct route_rule_pair){.output = pair->output, .input = pair->input,
+            .rule = i, .target = pair->target, .selected = pair->selected, .available = pair->available};
+    }
+    free_plans(plans, count); free(context.scope); *pairs = flat; return 0;
+}
 
 char *route_rules_scope(void) {
     char *directory = route_rules_directory(); if (!directory) return NULL;
     char *resolved = realpath(directory, NULL);
+    /* A whole-config import can remove an empty rules directory. Resolve its
+     * existing parent too, so an aliased XDG path keeps the same IPC scope. */
+    if(!resolved){
+        char *parent=xstrdup(directory);char *slash=strrchr(parent,'/');
+        if(slash){*slash=0;char *base=realpath(parent,NULL);
+            if(base){xasprintf(&resolved,"%s/rules",base);free(base);}
+            else if((slash=strrchr(parent,'/'))){*slash=0;base=realpath(parent,NULL);if(base){xasprintf(&resolved,"%s/pipemixer/rules",base);free(base);}}
+        }free(parent);
+    }
     const unsigned char *p = (const unsigned char *)(resolved ?: directory);
     uint64_t hash = UINT64_C(14695981039346656037);
     while (*p) { hash ^= *p++; hash *= UINT64_C(1099511628211); }

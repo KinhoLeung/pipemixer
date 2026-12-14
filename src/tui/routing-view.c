@@ -7,9 +7,54 @@
 
 #include "tui/routing-view.h"
 #include "i18n.h"
+#include "labels.h"
 #include "xmalloc.h"
 #include "utils.h"
 #include "macros.h"
+#include "tui/text.h"
+
+const char *routing_node_label(uint32_t id) {
+    const struct graph_node *node = graph_node_find(id);
+    if (!node) return "?";
+    const char *display = labels_node_display(&node->props);
+    if (display) return display;
+    const char *group = dict_get(&node->props, "pipemixer.group");
+    if (group && *group) return group;
+    const char *card = dict_get(&node->props, "api.alsa.card.name");
+    const char *model = card ? strchr(card, ',') : NULL;
+    if (model && model[1]) return model + 1;
+    return dict_get(&node->props, PW_KEY_NODE_NICK) ?: card
+        ?: dict_get(&node->props, PW_KEY_NODE_DESCRIPTION) ?: graph_node_name(id);
+}
+
+static void port_label(const struct graph_port *port, int columns, bool numbered, char *label, size_t size) {
+    const char *channel = dict_get(&port->props, "audio.channel") ?: dict_get(&port->props, PW_KEY_PORT_NAME) ?: "?";
+    const char *prefix = streq(dict_get(&port->props, PW_KEY_PORT_MONITOR), "true") ? "M/" : "";
+    char name[256], suffix[128], number[32] = "";
+    if (numbered) snprintf(number, sizeof(number), "#%u", port->id);
+    tui_text_short(channel, MAX(1, columns / 3), suffix, sizeof(suffix));
+    int available = columns - tui_text_width(suffix) - 1 - (int)strlen(prefix) - (int)strlen(number);
+    tui_text_short(routing_node_label(port->node_id), MAX(0, available), name, sizeof(name));
+    char full[512]; snprintf(full, sizeof(full), "%s%s%s:%s", prefix, name, number, suffix);
+    tui_text_short(full, columns, label, size);
+}
+
+struct label_collision { const struct graph_port *port; const char *label; int columns; bool found; };
+static void check_label(const struct graph_port *port, void *data) {
+    struct label_collision *check = data;
+    if (check->found || port->id == check->port->id || port->direction != check->port->direction || !graph_port_is_audio(port)) return;
+    char label[256]; port_label(port, check->columns, false, label, sizeof(label));
+    check->found = streq(check->label, label);
+}
+
+void routing_port_label(uint32_t id, int columns, char *label, size_t size) {
+    const struct graph_port *port = graph_port_find(id);
+    if (!port) { snprintf(label, size, "?"); return; }
+    char plain[256]; port_label(port, columns, false, plain, sizeof(plain));
+    struct label_collision check = {.port = port, .label = plain, .columns = columns};
+    graph_foreach_port(check_label, &check);
+    port_label(port, columns, check.found, label, size);
+}
 
 struct routing_fold { char *key; struct routing_fold *next; };
 struct raw_port { uint32_t id; const char *node, *name; enum routing_kind kind; unsigned sort; };
@@ -48,6 +93,9 @@ static void collect_port(const struct graph_port *port, void *data) {
     if (collect->filter->kind != ROUTING_ALL && collect->filter->kind != kind) return;
     const char *query = collect->filter->text, *port_name = dict_get(&port->props, PW_KEY_PORT_NAME) ?: "";
     if (*query && !contains(name, query) && !contains(port_name, query)
+        && !contains(routing_node_label(port->node_id), query)
+        && !contains(streq(dict_get(&node->props, "pipemixer.kind"), "bus")
+                     ? labels_get("bus", dict_get(&node->props, "pipemixer.group"))->note : NULL, query)
         && !contains(dict_get(&node->props, PW_KEY_NODE_DESCRIPTION), query)
         && !contains(dict_get(&node->props, PW_KEY_APP_NAME), query)
         && !contains(dict_get(&port->props, PW_KEY_PORT_ALIAS), query)
@@ -103,7 +151,20 @@ void routing_view_build(struct routing_axis *axis, enum pw_direction direction, 
             closed = folded(filter, group);
             struct routing_item *header = append(axis);
             header->key = xstrdup(group); header->group = xstrdup(group); header->ports = end - i; header->folded = closed;
-            xasprintf(&header->label, "%c %s (%u)", closed ? '+' : '-', filter->grouping == ROUTING_KIND ? tr(name) : name, end - i);
+            const struct graph_port *first = graph_port_find(collect.ports[i].id);
+            const char *label = filter->grouping == ROUTING_KIND ? tr(name) : routing_node_label(first->node_id);
+            const char *prefix = filter->grouping == ROUTING_NODE && streq(dict_get(&first->props, PW_KEY_PORT_MONITOR), "true") ? "M/" : "";
+            bool duplicate = false;
+            if (filter->grouping == ROUTING_NODE) for (unsigned p = 0; p < collect.count; p++) {
+                const struct graph_port *other = graph_port_find(collect.ports[p].id);
+                if (other->node_id != first->node_id && streq(label, routing_node_label(other->node_id))
+                    && streq(dict_get(&other->props, PW_KEY_PORT_MONITOR), "true") == (*prefix != 0)) {
+                    duplicate = true; break;
+                }
+            }
+            char number[32] = "";
+            if (duplicate) snprintf(number, sizeof(number), " #%u", first->node_id);
+            xasprintf(&header->label, "%c (%u)%s %s%s", closed ? '+' : '-', end - i, number, prefix, label);
         }
         if (!closed) for (unsigned p = i; p < end; p++) {
             struct routing_item *item = append(axis);
@@ -111,9 +172,8 @@ void routing_view_build(struct routing_axis *axis, enum pw_direction direction, 
             xasprintf(&item->key, "%c:%u", side, item->port);
             item->group = group ? xstrdup(group) : NULL;
             const struct graph_port *port = graph_port_find(item->port);
-            const char *alias = dict_get(&port->props, PW_KEY_PORT_ALIAS);
-            xasprintf(&item->label, "%s#%u %s%s%s", group ? "  " : "", item->port,
-                      alias ?: collect.ports[p].node, alias ? "" : ":", alias ? "" : collect.ports[p].name);
+            xasprintf(&item->label, "%s%s:%s #%u", group ? "  " : "", routing_node_label(port->node_id),
+                dict_get(&port->props, "audio.channel") ?: collect.ports[p].name, item->port);
         }
         free(group); i = end;
     }

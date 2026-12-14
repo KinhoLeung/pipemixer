@@ -36,6 +36,14 @@ int route_rule_enable(const char *name, bool enabled, char *error, size_t size);
 int route_rule_delete(const char *name, char *error, size_t size);
 struct route_rule_state route_rule_observe(const struct route_rule *rule);
 void route_rules_observe(const struct route_rule *rules, unsigned count, struct route_rule_state *states);
+struct route_rule_pair {
+    uint32_t output, input;
+    unsigned rule, target;
+    bool selected, available;
+};
+/* Same glob/channel, priority and fallback planner used by the engine.
+ * The caller owns the returned flat array; rule indexes refer to rules. */
+int route_rules_pairs(const struct route_rule *rules, unsigned count, struct route_rule_pair **pairs, unsigned *n_pairs);
 bool route_rules_running(void);
 void route_rules_print(const struct route_rule *rules, unsigned count, bool json);
 /* Foreground engine; the board audio supervisor keeps it running. */

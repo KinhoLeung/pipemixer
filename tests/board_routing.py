@@ -16,11 +16,18 @@ class Tui:
         self.master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 100, 0, 0))
         self.log = open('/tmp/board/routing-test.log', 'w')
-        self.process = subprocess.Popen([graph.BINARY, '-l', 'trace', '-L', '2'],
+        arguments = [graph.BINARY, '-l', 'trace', '-L', '2']
+        debugger = os.environ.get('PIPEMIXER_TUI_DEBUGGER')
+        if debugger:
+            arguments = [debugger, '-q', '-batch', '-ex', 'set logging file /tmp/board/ui-backtrace.log',
+                         '-ex', 'set logging overwrite on', '-ex', 'set logging redirect on',
+                         '-ex', 'set logging on', '-ex', 'run', '-ex', 'thread apply all bt',
+                         '--args', *arguments]
+        self.process = subprocess.Popen(arguments,
                                         stdin=slave, stdout=slave, stderr=self.log,
                                         env=dict(graph.ENV, TERM=term))
         os.close(slave)
-        self.drain(.5)
+        self.drain(3 if debugger else .5)
 
     def drain(self, seconds=.2):
         result = bytearray()
@@ -31,7 +38,8 @@ class Tui:
                     result.extend(os.read(self.master, 65536))
                 except OSError:
                     break
-        assert self.process.poll() is None, 'TUI exited: ' + open('/tmp/board/routing-test.log').read()
+        assert self.process.poll() is None, ('TUI exited with code ' + str(self.process.returncode)
+                                            + ': ' + open('/tmp/board/routing-test.log').read())
         return bytes(result)
 
     def send(self, keys):
@@ -65,7 +73,17 @@ def links_between(output, inp):
     return [l for l in graph.query('links') if l['output']['port_id'] == output and l['input']['port_id'] == inp]
 
 
+def selected_cell(ui):
+    for y, row in enumerate(ui.screen.cells):
+        if row[:2] != ['>', ' ']: continue
+        for x in range(1, len(row) - 1):
+            if row[x-1] == '[' and row[x+1] == ']' and row[x] in '.+!~:':
+                return x, y
+    raise AssertionError('Missing selected matrix intersection:\n' + ui.screen.text)
+
+
 def main():
+    from board_terminal import ViewTui
     names = [graph.PREFIX + name for name in ['a', 'b', 'c']]
     ui = None
     try:
@@ -94,8 +112,8 @@ def main():
         graph.reference_check()
         print('PASS connect/disconnect, fan-out, idempotency, feedback and invalid port checks', flush=True)
 
-        ui = Tui()
-        assert b'Routing matrix' in ui.send(b'r')
+        ui = ViewTui(); ui.send(b'r')
+        assert 'Routing matrix' in ui.screen.text
         outputs, inputs = sorted_ports('output'), sorted_ports('input')
         row = next(i for i, p in enumerate(outputs) if p['id'] == out['id'])
         column = next(i for i, p in enumerate(inputs) if p['id'] == inp['id'])
@@ -106,13 +124,12 @@ def main():
         graph.wait_for(lambda: not links_between(out['id'], inp['id']))
         print('PASS matrix keyboard connects and disconnects actual ports', flush=True)
 
-        # Mouse cell position follows the matrix's documented scrolling layout.
-        visible_rows, columns = 17, 8
-        row_scroll = max(0, row - visible_rows + 1)
-        col_scroll = max(0, column - columns + 1)
-        x = 40 + (column - col_scroll) * 7 + 3
-        y = 3 + row - row_scroll + 1
+        # Read the rendered cell so adaptive widths and scrolling are exercised.
+        x, y = selected_cell(ui)
+        x += 1; y += 1
         ui.send(('\x1b[<0;%d;%dM\x1b[<0;%d;%dm' % (x, y, x, y)).encode())
+        assert not links_between(out['id'], inp['id'])
+        ui.send(b'\n')
         graph.wait_for(lambda: links_between(out['id'], inp['id']))
         ui.resize(8, 30)
         ui.resize(40, 140)

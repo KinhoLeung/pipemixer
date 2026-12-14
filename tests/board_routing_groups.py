@@ -11,13 +11,14 @@ BUS, SEND, EFFECT = 'test_view_bus', 'test_view_send', 'test_view_eq'
 
 def main():
     ui = tone = None
+    original_links = graph.query('links')
     assert not any(n['name'] in NAMES or n['group'] in [BUS, SEND, EFFECT] for n in graph.query()['nodes'])
     try:
         for name in NAMES: graph.create_sink(name)
         ui = ViewTui(); ui.send(b'r/test_view_\nv')
         assert 'node/All' in ui.screen.text, ui.screen.text
         ui.send(b'g ')
-        assert 'folded' in ui.screen.text and not graph.query('links'), ui.screen.text
+        assert 'folded' in ui.screen.text and graph.query('links') == original_links, ui.screen.text
         ui.send(b'zZ')
         assert 'Input:  group:' in ui.screen.text and 'folded' in ui.screen.text, ui.screen.text
         ui.send(b'Zgjllll\n')
@@ -39,7 +40,7 @@ def main():
         assert 'Find: ' not in ui.screen.text and 'No matching' not in ui.screen.text, ui.screen.text
         ui.send(b'/test_view_\n')
         graph.remove_sink(NAMES[1]); ui.drain(.4)
-        assert not graph.query('links')
+        assert graph.query('links') == original_links
         graph.create_sink(NAMES[1]); ui.drain(.4)
         ui.send(b'vgjlll\n')
         graph.wait_for(lambda: any(l['output']['node_name'] == NAMES[0] and l['input']['node_name'] == NAMES[1] for l in graph.query('links')))

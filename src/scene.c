@@ -16,13 +16,16 @@
 #include <spa/utils/json.h>
 
 #include "scene.h"
+#include "labels.h"
 #include "monitor.h"
 #include "route-rules.h"
 #include "pw/common.h"
 #include "pw/graph.h"
 #include "pw/managed.h"
 #include "pw/effect-chain.h"
+#include "diagnostics.h"
 #include "utils.h"
+#include "config-store.h"
 #include "xmalloc.h"
 
 #define SCENE_LIMIT (8 * 1024 * 1024)
@@ -42,6 +45,7 @@ struct json {
     unsigned count;
 };
 static int clear_scene_recovery(const char *name);
+static uint64_t scene_now_ms(void);
 
 static struct json *jnew(enum json_type type) {
     struct json *v = xcalloc(1, sizeof(*v)); v->type = type; return v;
@@ -66,6 +70,20 @@ static struct json *jclone(const struct json *v) {
     copy->text = xstrdup(v->text); copy->number = v->number; copy->boolean = v->boolean;
     for (unsigned i = 0; i < v->count; i++) jadd(copy, v->items[i]->key, jclone(v->items[i]));
     return copy;
+}
+static bool jequal(const struct json *a, const struct json *b) {
+    if (!a || !b) return a == b;
+    if (a->type != b->type || a->count != b->count) return false;
+    if (a->type == J_STRING) return streq(a->text, b->text);
+    if (a->type == J_NUMBER) return a->number == b->number;
+    if (a->type == J_BOOL) return a->boolean == b->boolean;
+    for (unsigned i = 0; i < a->count; i++) {
+        const struct json *other = a->type == J_OBJECT ? NULL : b->items[i];
+        if (a->type == J_OBJECT) for (unsigned j = 0; j < b->count; j++)
+            if (streq(a->items[i]->key, b->items[j]->key)) { other = b->items[j]; break; }
+        if (!jequal(a->items[i], other)) return false;
+    }
+    return true;
 }
 static void jreplace_string(struct json *v, const char *text) {
     free(v->text); v->text = xstrdup(text); v->type = text ? J_STRING : J_NULL;
@@ -193,6 +211,7 @@ int scene_list(char ***names, unsigned *count) {
 }
 void scene_list_free(char **names, unsigned count) { for (unsigned i = 0; i < count; i++) free(names[i]); free(names); }
 int scene_delete(const char *name) {
+    CONFIG_WRITE_GUARD();
     char *path = scene_filename(name); if (!path) return -errno;
     char *startup = scene_startup_get();
     if (!startup) { free(path); return -errno; }
@@ -203,6 +222,7 @@ int scene_delete(const char *name) {
     free(startup);
     int result = unlink(path) < 0 && errno != ENOENT ? -errno : 0; free(path);
     if (!result) result = clear_scene_recovery(name);
+    if (!result) result = labels_remove("scene", name);
     return result;
 }
 
@@ -225,6 +245,7 @@ char *scene_startup_get(void) {
     return xstrdup(buffer);
 }
 int scene_startup_set(const char *name, char *error, size_t size) {
+    CONFIG_WRITE_GUARD();
     if (!managed_valid_name(name)) return fail(error, size, EINVAL, "invalid startup scene name");
     if (!streq(name, "off")) { int result = scene_validate(name, error, size); if (result < 0) return result; }
     char *filename = startup_filename(), *temporary = NULL, *directory = NULL;
@@ -383,6 +404,17 @@ static int validate_schema(struct json *doc, char *error, size_t size) {
             result = fail(error, size, EINVAL, "invalid default device"); goto done;
         }
     }
+    const struct json *configured = jget(doc, "configured_defaults");
+    if (configured && (!typed(configured, J_OBJECT) || configured->count > 2)) {
+        result = fail(error, size, EINVAL, "invalid configured default preferences"); goto done;
+    }
+    for (unsigned i = 0; configured && i < configured->count; i++) {
+        const struct json *value = configured->items[i];
+        if ((!streq(value->key, "sink") && !streq(value->key, "source"))
+            || (value->type != J_NULL && (value->type != J_STRING || !*value->text || strlen(value->text) > 4096))) {
+            result = fail(error, size, EINVAL, "invalid configured default preference"); goto done;
+        }
+    }
     /* Kahn's algorithm checks the desired graph, including implicit DSP and
      * loopback edges, before any worker or link is created. */
     unsigned *degree = xcalloc(nodes->count + 1, sizeof(*degree)), *queue = xcalloc(nodes->count + 1, sizeof(*queue));
@@ -433,6 +465,10 @@ static struct json *read_scene(const char *name, char *error, size_t size) {
 }
 int scene_validate(const char *name, char *error, size_t size) {
     struct json *doc = read_scene(name, error, size); if (!doc) return -errno; jfree(doc); return 0;
+}
+int scene_validate_file(const char *path,char *error,size_t size){
+    struct json *doc=read_document(path,SCENE_LIMIT,error,size);if(!doc)return -errno;
+    int r=validate_schema(doc,error,size);jfree(doc);return r;
 }
 
 struct lookup { const char *name; uint32_t id; unsigned count; };
@@ -584,6 +620,15 @@ static int compare_objects(const void *a, const void *b) {
     const char *name = jtext(left, "name"), *other = jtext(right, "name");
     return strcmp(name ?: "", other ?: "");
 }
+static int compare_links(const void *a, const void *b) {
+    const struct json *left = *(struct json *const *)a, *right = *(struct json *const *)b;
+    const char *ends[] = {"output", "input"}, *keys[] = {"node", "port"};
+    for (unsigned e = 0; e < 2; e++) for (unsigned k = 0; k < 2; k++) {
+        int result = strcmp(jtext(jget(left, ends[e]), keys[k]), jtext(jget(right, ends[e]), keys[k]));
+        if (result) return result;
+    }
+    return 0;
+}
 static int scene_lock(bool shared) {
     char *path;
     xasprintf(&path, "%s/pipemixer-scene.lock", getenv("XDG_RUNTIME_DIR") ?: "/tmp");
@@ -601,26 +646,66 @@ static int scene_lock(bool shared) {
         nanosleep(&delay, NULL);
     }
 }
-int scene_save(const char *name, char *error, size_t size) {
-    if (!graph_ready()) return -EAGAIN;
-    int lock = scene_lock(true);
-    if (lock < 0) return fail(error, size, -lock, "another scene is being loaded");
+/* Capture once, before any requests are sent. Recovery's snapshot is the
+ * destination scene; this document is the actual state being left behind. */
+static struct json *capture_scene(char *error, size_t size) {
+    if (!graph_ready()) { errno = EAGAIN; return NULL; }
     struct json *doc = jnew(J_OBJECT);
     jadd(doc, "format", jstr("pipemixer.scene")); jadd(doc, "version", jnum(2));
-    jadd(doc, "devices", jnew(J_ARRAY));
-    jadd(doc, "paths", jnew(J_ARRAY)); jadd(doc, "nodes", jnew(J_ARRAY)); jadd(doc, "links", jnew(J_ARRAY));
+    jadd(doc, "devices", jnew(J_ARRAY)); jadd(doc, "paths", jnew(J_ARRAY));
+    jadd(doc, "nodes", jnew(J_ARRAY)); jadd(doc, "links", jnew(J_ARRAY));
     struct json *defaults = jnew(J_OBJECT); jadd(doc, "defaults", defaults);
     jadd(defaults, "sink", jstr(pipewire_get_default(DEFAULT_AUDIO_SINK)));
     jadd(defaults, "source", jstr(pipewire_get_default(DEFAULT_AUDIO_SOURCE)));
+    struct json *configured = jnew(J_OBJECT); jadd(doc, "configured_defaults", configured);
+    jadd(configured, "sink", jstr(pipewire_get_default(DEFAULT_CONFIGURED_AUDIO_SINK)));
+    jadd(configured, "source", jstr(pipewire_get_default(DEFAULT_CONFIGURED_AUDIO_SOURCE)));
     struct capture capture = {.doc = doc, .error = error, .size = size};
     pipewire_foreach_device(capture_device, &capture);
     graph_foreach_node(capture_node, &capture); graph_foreach_link(capture_link, &capture);
     int result = capture.status;
     if (!result) result = validate_schema(doc, error, size);
-    if (result < 0) { jfree(doc); close(lock); return result; }
-    struct json *nodes = jget(doc, "nodes"), *paths = jget(doc, "paths");
+    if (result < 0) { jfree(doc); errno = -result; return NULL; }
+    struct json *nodes = jget(doc, "nodes"), *paths = jget(doc, "paths"), *devices = jget(doc, "devices"), *links = jget(doc, "links");
     if (nodes->count > 1) qsort(nodes->items, nodes->count, sizeof(*nodes->items), compare_objects);
     if (paths->count > 1) qsort(paths->items, paths->count, sizeof(*paths->items), compare_objects);
+    if (devices->count > 1) qsort(devices->items, devices->count, sizeof(*devices->items), compare_objects);
+    if (links->count > 1) qsort(links->items, links->count, sizeof(*links->items), compare_links);
+    return doc;
+}
+char *scene_backup_filename(void) {
+    char *directory = scene_directory(); if (!directory) return NULL;
+    *strrchr(directory, '/') = 0;
+    char *path; xasprintf(&path, "%s/scene-backup.json", directory); free(directory); return path;
+}
+static int write_document(const char *filename, const struct json *doc, char *error, size_t size) {
+    char *directory = xstrdup(filename), *temporary = NULL; *strrchr(directory, '/') = 0;
+    int result = make_directory(directory); if (result < 0) goto out;
+    xasprintf(&temporary, "%s.tmp-XXXXXX", filename);
+    int fd = mkostemp(temporary, O_CLOEXEC); if (fd < 0) { result = -errno; goto out; }
+    FILE *file = fdopen(fd, "w"); if (!file) { result = -errno; close(fd); goto out; }
+    jwrite(file, doc, 0); fputc('\n', file);
+    if (ferror(file) || fflush(file) || ftell(file) > SCENE_LIMIT || fsync(fd)) result = -(errno ?: EFBIG);
+    if (fclose(file) && !result) result = -errno;
+    if (!result && rename(temporary, filename) < 0) result = -errno;
+    if (!result) {
+        int dirfd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dirfd < 0) result = -errno;
+        else { if (fsync(dirfd) < 0) result = -errno; close(dirfd); }
+    }
+out:
+    if (temporary) unlink(temporary);
+    if (result < 0) fail(error, size, -result, "cannot save scene snapshot: %s", strerror(-result));
+    free(directory); free(temporary); return result;
+}
+int scene_save(const char *name, char *error, size_t size) {
+    CONFIG_WRITE_GUARD();
+    if (!graph_ready()) return -EAGAIN;
+    int lock = scene_lock(true);
+    if (lock < 0) return fail(error, size, -lock, "another scene is being loaded");
+    struct json *doc = capture_scene(error, size);
+    if (!doc) { int result = -errno; close(lock); return result; }
+    int result;
     char *directory = scene_directory(), *filename = scene_filename(name), *temporary = NULL;
     if (!directory || !filename) { result = -errno; goto out; }
     result = make_directory(directory); if (result < 0) goto out;
@@ -648,6 +733,8 @@ struct scene_job {
     char *name;
     struct path_job *paths;
     bool *node_sent, *link_sent;
+    uint64_t *node_retry;
+    uint64_t defaults_retry;
     bool defaults_sent, remove_sent;
     unsigned phase;
     int lock_fd;
@@ -664,6 +751,19 @@ struct scene_job {
     char edit_error[256];
     time_t edit_deadline;
     int edit_pending_error;
+    struct json *before;
+    bool changed, restoring, finished;
+    int failure;
+    char failure_message[256], restore_message[160];
+    unsigned restore_failed, restore_phase;
+    uint64_t restore_deadline, restore_limit;
+    bool *profile_done, *route_done, *node_done, *link_done;
+    bool backup_saved;
+    bool from_backup;
+    bool backup_prune_sent;
+    bool effective_done[2];
+    uint64_t effective_retry;
+    uint64_t settled_since;
 };
 static int activate_recovery(struct scene_job *job, char *error, size_t size);
 static int complete_edit_recovery(struct scene_job *job);
@@ -724,6 +824,7 @@ static int restore_profiles(struct scene_job *job, char *error, size_t size) {
         if (profile->active) continue;
         pending = true;
         if (!job->profile_sent[i]) {
+            job->changed = true;
             result = device_set_profile(device, profile->index);
             if (result < 0) return fail(error, size, -result, "cannot restore profile on '%s'", jtext(devices->items[i], "name"));
             job->profile_sent[i] = true;
@@ -749,6 +850,7 @@ static int restore_routes(struct scene_job *job, char *error, size_t size) {
         if (route->active) continue;
         pending = true;
         if (!job->route_sent[i]) {
+            job->changed = true;
             result = node_set_route(node, route->index); if (result < 0) return result;
             job->route_sent[i] = true;
         }
@@ -781,6 +883,21 @@ static int path_matches(const struct json *path, char *error, size_t size) {
             return fail(error, size, EEXIST, "send '%s' has different endpoints", name);
     }
     return 0;
+}
+static bool path_can_replace(const struct json *path) {
+    const struct graph_node *live = managed_find("effect", jtext(path, "name"), "input");
+    return streq(jtext(path, "kind"), "effect") && (jtext(path, "chain") || (live && dict_get(&live->props, "pipemixer.chain")));
+}
+static void dependent_replacements(const struct json *doc, struct path_job *states) {
+    const struct json *paths = jget(doc, "paths"); bool changed;
+    do {
+        changed = false;
+        for (unsigned i = 0; i < paths->count; i++) {
+            const struct json *path = paths->items[i]; if (states[i].replace || !streq(jtext(path, "kind"), "send")) continue;
+            int src = path_owner(doc, jtext(path, "source")), dst = path_owner(doc, jtext(path, "destination"));
+            if ((src >= 0 && states[src].replace) || (dst >= 0 && states[dst].replace)) { states[i].replace = true; changed = true; }
+        }
+    } while (changed);
 }
 static void jremove(struct json *array, unsigned index) {
     jfree(array->items[index]);
@@ -875,52 +992,65 @@ static int prepare_scene(struct scene_job *job, char *error, size_t size) {
     for (unsigned i = 0; i < paths->count; i++) {
         const struct json *path=paths->items[i]; const char *name=jtext(path,"name");
         result = path_matches(path,error,size);
-        const struct graph_node *live=managed_find("effect",name,"input");
-        bool editable=streq(jtext(path,"kind"),"effect") && (jtext(path,"chain") || (live && dict_get(&live->props,"pipemixer.chain")));
-        if (result == -EEXIST && editable) { job->paths[i].replace=true; error[0]=0; }
+        if (result == -EEXIST && path_can_replace(path)) { job->paths[i].replace=true; error[0]=0; }
         else if (result < 0 && result != -EAGAIN) return result;
         if (job->edit_name && streq(jtext(path,"kind"),"effect") && streq(name,job->edit_name)) job->paths[i].replace=true;
     }
-    bool changed;
-    do {
-        changed=false;
-        for(unsigned i=0;i<paths->count;i++) {
-            const struct json *path=paths->items[i]; if(job->paths[i].replace || !streq(jtext(path,"kind"),"send"))continue;
-            int src=path_owner(doc,jtext(path,"source")),dst=path_owner(doc,jtext(path,"destination"));
-            if((src>=0 && job->paths[src].replace)||(dst>=0 && job->paths[dst].replace)) {job->paths[i].replace=true;changed=true;}
-        }
-    } while(changed);
+    dependent_replacements(doc, job->paths);
     job->affected=xcalloc(nodes->count+1,sizeof(bool));
     for(unsigned i=0;i<nodes->count;i++) {
         int owner=path_owner(doc,jtext(nodes->items[i],"name"));
         job->affected[i]=owner>=0 && job->paths[owner].replace;
     }
     job->node_sent = xcalloc(nodes->count + 1, sizeof(*job->node_sent));
+    job->node_retry = xcalloc(nodes->count + 1, sizeof(*job->node_retry));
     job->route_sent = xcalloc(nodes->count + 1, sizeof(*job->route_sent));
     job->link_sent = xcalloc(jget(doc, "links")->count + 1, sizeof(*job->link_sent)); job->prepared = true;
     return 0;
 }
-static struct scene_job *load_scene(const char *name, bool available, char *error, size_t size) {
-    struct json *doc = read_scene(name, error, size); if (!doc) return NULL;
-    int lock = scene_lock(false);
-    if (lock < 0) { jfree(doc); errno = -lock; fail(error, size, errno, "another scene is being loaded"); return NULL; }
-    if (!available) {
-        const struct json *nodes = jget(doc, "nodes");
-        for (unsigned i = 0; i < nodes->count; i++) {
-            const char *node = jtext(nodes->items[i], "name"); uint32_t id;
-            if (path_owner(doc, node) >= 0 || jtext(nodes->items[i], "device")) continue;
-            int result = resolve_node(node, &id);
-            if (result < 0) { fail(error, size, -result, "external node '%s' is missing or ambiguous", node); jfree(doc); close(lock); errno = -result; return NULL; }
-        }
+static int check_external_nodes(const struct json *doc, char *error, size_t size) {
+    const struct json *nodes = jget(doc, "nodes");
+    for (unsigned i = 0; i < nodes->count; i++) {
+        const char *node = jtext(nodes->items[i], "name"); uint32_t id;
+        if (path_owner(doc, node) >= 0 || jtext(nodes->items[i], "device")) continue;
+        int result = resolve_node(node, &id);
+        if (result < 0) return fail(error, size, -result, "external node '%s' is missing or ambiguous", node);
     }
-    struct scene_job *job = xcalloc(1, sizeof(*job)); job->doc = doc; job->snapshot = jclone(doc); job->lock_fd = lock;
-    job->name = xstrdup(name); job->available = available;
+    return 0;
+}
+static struct scene_job *new_scene_job(struct json *doc, struct json *before, const char *name, bool available, bool backup, int lock) {
+    struct scene_job *job = xcalloc(1, sizeof(*job)); job->doc = doc; job->snapshot = jclone(doc); job->before = before; job->lock_fd = lock;
+    job->name = xstrdup(name); job->available = available; job->from_backup = backup;
     const struct json *devices = jget(doc, "devices"); unsigned count = devices ? devices->count : 0;
     job->profile_sent = xcalloc(count + 1, sizeof(*job->profile_sent)); job->skip_devices = xcalloc(count + 1, sizeof(*job->skip_devices));
     return job;
 }
+static struct json *read_scene_source(const char *name, bool backup, char *error, size_t size) {
+    if (!backup) return read_scene(name, error, size);
+    char *filename = scene_backup_filename();
+    if (!filename) return NULL;
+    struct json *doc = read_document(filename, SCENE_LIMIT, error, size); free(filename);
+    if (!doc) return NULL;
+    int result = validate_schema(doc, error, size);
+    if (result < 0) { jfree(doc); errno = -result; return NULL; }
+    return doc;
+}
+static struct scene_job *load_scene_source(const char *name, bool available, bool backup, char *error, size_t size) {
+    struct json *doc = read_scene_source(name, backup, error, size); if (!doc) return NULL;
+    int lock = scene_lock(false);
+    if (lock < 0) { jfree(doc); errno = -lock; fail(error, size, errno, "another scene is being loaded"); return NULL; }
+    int result = available ? 0 : check_external_nodes(doc, error, size);
+    if (result < 0) { jfree(doc); close(lock); errno = -result; return NULL; }
+    struct json *before = capture_scene(error, size);
+    if (!before) { int code = errno; jfree(doc); close(lock); errno = code; return NULL; }
+    return new_scene_job(doc, before, name, available, backup, lock);
+}
+static struct scene_job *load_scene(const char *name, bool available, char *error, size_t size) {
+    return load_scene_source(name, available, false, error, size);
+}
 struct scene_job *scene_load(const char *name, char *error, size_t size) { return load_scene(name, false, error, size); }
 struct scene_job *scene_load_available(const char *name, char *error, size_t size) { return load_scene(name, true, error, size); }
+struct scene_job *scene_load_backup(char *error, size_t size) { return load_scene_source("@backup", false, true, error, size); }
 static void chain_param(struct json *params,const char *name,double value) {
     struct json *param=jnew(J_OBJECT);jadd(param,"name",jstr(name));jadd(param,"value",jnum(value));jadd(params,NULL,param);
 }
@@ -961,7 +1091,15 @@ struct scene_job *scene_edit_effect(const char *name,const struct effect_chain *
     return job;
 }
 unsigned scene_job_skipped(const struct scene_job *job) { return job ? job->skipped : 0; }
+bool scene_job_replaces_path(const struct scene_job *job,const char *kind,const char *name) {
+    if(!job||!job->paths||!kind||!name)return false;
+    const struct json *paths=jget(job->doc,"paths");
+    for(unsigned i=0;i<paths->count;i++)if(job->paths[i].replace
+        &&streq(kind,jtext(paths->items[i],"kind"))&&streq(name,jtext(paths->items[i],"name")))return true;
+    return false;
+}
 const char *scene_job_stage(const struct scene_job *job) {
+    if (job && job->restoring) return "restoring previous scene state";
     static const char *stages[] = {"hardware profiles/device enumeration", "hardware routes", "audio workers", "channel layout/DSP parameters",
                                   "volume/mute/stream targets/default devices", "obsolete connections", "connections/final parameters"};
     return job && job->phase < sizeof(stages) / sizeof(stages[0]) ? stages[job->phase] : "PipeWire state";
@@ -1001,6 +1139,7 @@ static int replace_paths(struct scene_job *job,char *error,size_t size) {
     if(job->replace_phase==1) {
         for(unsigned i=0;i<paths->count;i++)if(job->paths[i].preview_pid>0 && managed_find("effect",job->paths[i].preview,NULL))return -EAGAIN;
         for(unsigned i=0;i<paths->count;i++)if(job->paths[i].replace) {
+            job->changed=true;
             int result=managed_remove(jtext(paths->items[i],"kind"),jtext(paths->items[i],"name"));if(result<0)return result;
         }
         job->committed=true;job->replace_phase++;return -EAGAIN;
@@ -1036,6 +1175,9 @@ static int create_paths(struct scene_job *job, char *error, size_t size) {
             if (!result && managed_ready(kind, name)) state->ready = true;
             continue;
         }
+        int idle = managed_worker_idle(kind, name);
+        if (idle < 0) return fail(error, size, -idle, "cannot inspect worker '%s'", name);
+        if (!idle) continue;
         const char *source = NULL, *destination = NULL; char *owned = NULL;
         if (streq(kind, "send")) {
             uint32_t src, dest;
@@ -1054,6 +1196,7 @@ static int create_paths(struct scene_job *job, char *error, size_t size) {
                 xasprintf(&owned, "@%s", state->temporary); source = owned;
             }
         }
+        job->changed = true;
         state->pid = managed_spawn(kind, name, source, destination); free(owned);
         if (state->pid < 0) return fail(error, size, -state->pid, "cannot create %s '%s': %s", kind, name, strerror(-state->pid));
         state->created = true;
@@ -1124,12 +1267,8 @@ static int validate_runtime(struct scene_job *job, char *error, size_t size) {
     }
     return 0;
 }
-static int apply_states(struct scene_job *job, char *error, size_t size) {
-    const struct json *nodes = jget(job->doc, "nodes"), *defaults = jget(job->doc, "defaults");
-    bool pending = false;
-    for (unsigned i = 0; i < nodes->count; i++) {
-        if(job->edit_name && !job->affected[i])continue;
-        const struct json *saved = nodes->items[i], *params = jget(saved, "params"); uint32_t id;
+static int apply_node_state(struct scene_job *job, unsigned i, char *error, size_t size) {
+        const struct json *saved = jget(job->doc, "nodes")->items[i], *params = jget(saved, "params"); uint32_t id;
         int result = resolve_node(jtext(saved, "name"), &id);
         if (result < 0) return fail(error, size, -result, "node '%s' disappeared", jtext(saved, "name"));
         struct node *legacy = node_lookup(id); const struct param_props *props = node_get_params(legacy);
@@ -1140,6 +1279,8 @@ static int apply_states(struct scene_job *job, char *error, size_t size) {
             for (unsigned c = 0; c < props->n_channels; c++) if (fabs(props->channel_volumes[c] - volumes[c]) > 1e-4) match = false;
         }
         const struct graph_node *node = graph_node_find(id);
+        if (!streq(jtext(saved, "class"), dict_get(&node->props, PW_KEY_MEDIA_CLASS)))
+            return fail(error, size, EINVAL, "media class changed on '%s'", jtext(saved, "name"));
         const char *names[params->count + 1]; double values[params->count + 1]; param_values(params, names, values);
         for (unsigned c = 0; c < params->count; c++) {
             const struct graph_control *control = graph_control_find(node, names[c]);
@@ -1152,8 +1293,11 @@ static int apply_states(struct scene_job *job, char *error, size_t size) {
             if (!pipewire_stream_target_matches(id, dest)) match = false;
         }
         if (!match) {
-            pending = true;
-            if (job->node_sent[i]) continue;
+            /* Session policy can restore its cached Props just after a new
+             * worker becomes ready. Retry a still-unmatched request, bounded
+             * by the operation/rollback deadline, instead of waiting forever. */
+            if (job->node_sent[i] && scene_now_ms() < job->node_retry[i]) return -EAGAIN;
+            job->changed = true;
             if (props && props->n_channels) {
                 result = node_set_volumes(legacy, volumes, props->n_channels); if (result < 0) return result;
                 node_set_mute(legacy, jget(saved, "mute")->boolean);
@@ -1161,7 +1305,53 @@ static int apply_states(struct scene_job *job, char *error, size_t size) {
             if (params->count) { result = graph_set_controls(id, names, values, params->count); if (result < 0) return result; }
             if (target && !pipewire_set_stream_target(id, dest)) return fail(error, size, EIO, "cannot restore stream target");
             job->node_sent[i] = true;
+            job->node_retry[i] = scene_now_ms() + 200;
+            return -EAGAIN;
         }
+        return 0;
+}
+static int apply_backup_defaults(struct scene_job *job, char *error, size_t size) {
+    const struct json *configured = jget(job->doc, "configured_defaults"), *defaults = jget(job->doc, "defaults");
+    bool pending = false; uint64_t now = scene_now_ms();
+    for (unsigned i = 0; configured && i < configured->count; i++) {
+        const struct json *value = configured->items[i];
+        enum default_metadata_key key = streq(value->key, "sink") ? DEFAULT_CONFIGURED_AUDIO_SINK : DEFAULT_CONFIGURED_AUDIO_SOURCE;
+        const char *current = pipewire_get_default(key);
+        if ((value->type == J_NULL && !current) || streq(value->text, current)) continue;
+        pending = true;
+        if (now >= job->defaults_retry) {
+            job->changed = true;
+            if (!(value->type == J_NULL ? pipewire_clear_default(key) : pipewire_set_default(key, value->text)))
+                return fail(error, size, EIO, "cannot restore configured default preference");
+        }
+    }
+    if (!pending) for (unsigned i = 0; i < defaults->count; i++) {
+        const struct json *value = defaults->items[i];
+        enum default_metadata_key key = streq(value->key, "sink") ? DEFAULT_AUDIO_SINK : DEFAULT_AUDIO_SOURCE;
+        const char *current = pipewire_get_default(key);
+        if ((value->type == J_NULL && !current) || streq(value->text, current)) continue;
+        pending = true;
+        if (now >= job->defaults_retry) {
+            job->changed = true;
+            if (!(value->type == J_NULL ? pipewire_clear_default(key) : pipewire_set_default(key, value->text)))
+                return fail(error, size, EIO, "cannot restore effective default device");
+        }
+    }
+    if (pending && now >= job->defaults_retry) { job->changed = true; job->defaults_retry = now + 200; }
+    return pending ? -EAGAIN : 0;
+}
+static int apply_states(struct scene_job *job, char *error, size_t size) {
+    const struct json *nodes = jget(job->doc, "nodes"), *defaults = jget(job->doc, "defaults");
+    bool pending = false;
+    for (unsigned i = 0; i < nodes->count; i++) {
+        if(job->edit_name && !job->affected[i])continue;
+        int result = apply_node_state(job, i, error, size);
+        if (result == -EAGAIN) pending = true;
+        else if (result < 0) return result;
+    }
+    if (job->from_backup) {
+        int result = apply_backup_defaults(job, error, size);
+        return result ? result : pending ? -EAGAIN : 0;
     }
     bool defaults_match = true;
     for (unsigned i = 0; i < defaults->count; i++) {
@@ -1170,10 +1360,14 @@ static int apply_states(struct scene_job *job, char *error, size_t size) {
         bool sink = streq(value->key, "sink");
         if (streq(value->text, pipewire_get_default(sink ? DEFAULT_AUDIO_SINK : DEFAULT_AUDIO_SOURCE))) continue;
         defaults_match = false;
-        if (!job->defaults_sent && !pipewire_set_default(sink ? DEFAULT_CONFIGURED_AUDIO_SINK : DEFAULT_CONFIGURED_AUDIO_SOURCE, value->text))
-            return fail(error, size, EIO, "cannot restore default device");
+        if (!job->defaults_sent || scene_now_ms() >= job->defaults_retry) {
+            job->changed = true;
+            if (!pipewire_set_default(sink ? DEFAULT_CONFIGURED_AUDIO_SINK : DEFAULT_CONFIGURED_AUDIO_SOURCE, value->text))
+                return fail(error, size, EIO, "cannot restore default device");
+        }
     }
     job->defaults_sent = true;
+    if (!defaults_match && scene_now_ms() >= job->defaults_retry) job->defaults_retry = scene_now_ms() + 200;
     return pending || !defaults_match ? -EAGAIN : 0;
 }
 struct remove_links { struct scene_job *job; bool send, pending; int result; };
@@ -1194,7 +1388,25 @@ static void remove_extra_link(const struct graph_link *link, void *data) {
             && out == info->output_port_id && in == info->input_port_id) return;
     }
     remove->pending = true;
-    if (remove->send) { int result = graph_disconnect(info->output_port_id, info->input_port_id); if (result < 0) remove->result = result; }
+    if (remove->send) { remove->job->changed = true; int result = graph_disconnect(info->output_port_id, info->input_port_id); if (result < 0) remove->result = result; }
+}
+static int prune_backup_paths(struct scene_job *job, char *error, size_t size) {
+    if (!job->from_backup) return 0;
+    const struct json *paths = jget(job->before, "paths"); bool pending = false;
+    /* Remove Sends before their endpoints. Only managed paths recorded in the
+     * current snapshot are eligible; unrelated applications are never killed. */
+    for (unsigned pass = 0; pass < 2; pass++) for (unsigned i = 0; i < paths->count; i++) {
+        const struct json *path = paths->items[i]; const char *kind = jtext(path, "kind"), *name = jtext(path, "name");
+        if (streq(kind, "send") != (pass == 0)) continue;
+        char *input = path_node_name(path, "input"); bool retained = path_owner(job->doc, input) >= 0; free(input);
+        if (retained || (!managed_find(kind, name, "input") && !managed_find(kind, name, "output"))) continue;
+        pending = true;
+        if (!job->backup_prune_sent) {
+            job->changed = true; int result = managed_remove(kind, name);
+            if (result < 0) return fail(error, size, -result, "cannot remove path '%s' while restoring snapshot", name);
+        }
+    }
+    job->backup_prune_sent = true; return pending ? -EAGAIN : 0;
 }
 static int scene_step_inner(struct scene_job *job, char *error, size_t size) {
     if (!job || !graph_ready()) return -EAGAIN;
@@ -1207,6 +1419,7 @@ static int scene_step_inner(struct scene_job *job, char *error, size_t size) {
         if(!job->edit_name){result = restore_routes(job, error, size); if (result) return result;} job->phase++;
     }
     if (job->phase == 2) {
+        result = prune_backup_paths(job, error, size); if (result) return result;
         result = replace_paths(job,error,size);if(result)return result;
         result = create_paths(job, error, size); if (result) return result; job->phase++;
     }
@@ -1236,6 +1449,7 @@ static int scene_step_inner(struct scene_job *job, char *error, size_t size) {
         if (link && link->info->state == PW_LINK_STATE_ERROR) return fail(error, size, EIO, "scene link failed: %s", link->info->error ?: "unknown error");
         if (link && link->info->state >= PW_LINK_STATE_PAUSED) continue;
         if (!job->link_sent[i]) {
+            job->changed = true;
             result = graph_connect_saved(out,in,jtext(links->items[i],"route_rule"),jtext(links->items[i],"rule_set"),jtext(links->items[i],"batch"));
             if (result < 0) return fail(error, size, -result, "cannot restore link: %s", result == -ELOOP ? "audio feedback loop" : strerror(-result));
             job->link_sent[i] = true;
@@ -1243,6 +1457,13 @@ static int scene_step_inner(struct scene_job *job, char *error, size_t size) {
         return -EAGAIN;
     }
     result = apply_states(job, error, size);
+    if (job->before) {
+        if (result) job->settled_since = 0;
+        else {
+            if (!job->settled_since) job->settled_since = scene_now_ms();
+            if (scene_now_ms() - job->settled_since < 600) return -EAGAIN;
+        }
+    }
     if (!result && !job->activated && !job->edit_name) {
         result = activate_recovery(job, error, size);
         if (!result) job->activated = true;
@@ -1250,15 +1471,300 @@ static int scene_step_inner(struct scene_job *job, char *error, size_t size) {
     if(!result && !job->activated && job->edit_name){result=complete_edit_recovery(job);if(!result)job->activated=true;}
     return result;
 }
+bool scene_job_restoring(const struct scene_job *job) {
+    return job && (job->restoring || job->edit_failure);
+}
+unsigned scene_job_restore_failures(const struct scene_job *job) { return job ? job->restore_failed : 0; }
+const char *scene_job_failure(const struct scene_job *job) { return job ? job->failure_message : ""; }
+const char *scene_job_restore_detail(const struct scene_job *job) { return job ? job->restore_message : ""; }
 bool scene_job_error(struct scene_job *job,int code,const char *message) {
-    if(!job||!job->edit_name||!job->committed||job->edit_failure)return false;
+    if (!job || job->finished) return false;
+    if (job->edit_name && (!job->committed || job->edit_failure)) return false;
+    if (!job->edit_name && !job->before) return false;
+    if (job->restoring) {
+        if (code == -ECANCELED || code == -ETIMEDOUT) return true;
+        /* A failed restore request must not stop the remaining restore work. */
+        job->restore_failed++;
+        if (!job->restore_message[0]) snprintf(job->restore_message,sizeof(job->restore_message),"%s",message ?: strerror(code < 0 ? -code : EIO));
+        return true;
+    }
     job->edit_pending_error=code<0?code:-EIO;snprintf(job->edit_error,sizeof(job->edit_error),"%s",message?:strerror(-job->edit_pending_error));return true;
 }
+static uint64_t scene_now_ms(void) { return diagnostics_now_ns() / 1000000; }
+static void restore_problem(struct scene_job *job, const char *kind, const char *name, int result) {
+    job->restore_failed++;
+    if (!job->restore_message[0]) snprintf(job->restore_message, sizeof(job->restore_message),
+        "%s '%s': %s", kind, name ?: "", strerror(result < 0 ? -result : EIO));
+}
+static void restore_next(struct scene_job *job, unsigned milliseconds) {
+    job->restore_phase++;
+    uint64_t next = scene_now_ms() + milliseconds;
+    job->restore_deadline = next < job->restore_limit ? next : job->restore_limit;
+}
+static bool restore_expired(const struct scene_job *job) { return scene_now_ms() >= job->restore_deadline; }
+static void cancel_new_paths(struct scene_job *job) {
+    const struct json *paths = jget(job->doc, "paths");
+    for (unsigned i = 0; job->paths && i < paths->count; i++) {
+        struct path_job *state = &job->paths[i];
+        if (state->created) {
+            managed_cancel(state->pid);
+            managed_remove(jtext(paths->items[i], "kind"), jtext(paths->items[i], "name"));
+        }
+        if (state->preview_pid > 0) managed_cancel(state->preview_pid);
+        if (state->temporary) { unlink(state->temporary); free(state->temporary); state->temporary = NULL; }
+    }
+}
+static void begin_restore(struct scene_job *job, int failure, const char *message) {
+    job->failure = failure;
+    snprintf(job->failure_message, sizeof(job->failure_message), "%s", message && *message ? message : strerror(-failure));
+    job->restoring = true; job->restore_limit = scene_now_ms() + 30000;
+    job->settled_since = 0;
+    job->restore_deadline = scene_now_ms() + 3000;
+    cancel_new_paths(job);
+}
+static void restore_document(struct scene_job *job) {
+    jfree(job->doc); job->doc = jclone(job->before);
+    free(job->paths); free(job->node_sent); free(job->node_retry); free(job->route_sent); free(job->link_sent);
+    free(job->profile_sent); free(job->skip_devices); free(job->affected);
+    unsigned paths = jget(job->doc, "paths")->count, nodes = jget(job->doc, "nodes")->count,
+        links = jget(job->doc, "links")->count, devices = jget(job->doc, "devices")->count;
+    job->paths = xcalloc(paths + 1, sizeof(*job->paths));
+    job->node_sent = xcalloc(nodes + 1, sizeof(bool)); job->route_sent = xcalloc(nodes + 1, sizeof(bool));
+    job->node_retry = xcalloc(nodes + 1, sizeof(*job->node_retry));
+    job->link_sent = xcalloc(links + 1, sizeof(bool)); job->profile_sent = xcalloc(devices + 1, sizeof(bool));
+    job->skip_devices = xcalloc(devices + 1, sizeof(bool)); job->affected = xcalloc(nodes + 1, sizeof(bool));
+    job->profile_done = xcalloc(devices + 1, sizeof(bool)); job->route_done = xcalloc(nodes + 1, sizeof(bool));
+    job->node_done = xcalloc(nodes + 1, sizeof(bool)); job->link_done = xcalloc(links + 1, sizeof(bool));
+    /* Rebase only the recovery ledger, preserving the previous active scene. */
+    for (unsigned i = 0; i < nodes; i++) job->affected[i] = true;
+    job->defaults_sent = job->remove_sent = false;
+}
+/* Best-effort restoration is deliberately independent for each object. An
+ * unplugged card must not prevent restoring an unrelated card, bus or level. */
+static int restore_scene(struct scene_job *job, char *error, size_t size) {
+    const struct json *paths = jget(job->doc, "paths");
+    if (job->restore_phase == 0) {
+        bool pending = false;
+        for (unsigned i = 0; job->paths && i < paths->count; i++) {
+            const struct path_job *state = &job->paths[i];
+            if ((state->created && (managed_child_status(state->pid) == -EAGAIN
+                    || managed_find(jtext(paths->items[i], "kind"), jtext(paths->items[i], "name"), NULL)))
+                || (state->preview_pid > 0 && (managed_child_status(state->preview_pid) == -EAGAIN
+                    || managed_find("effect", state->preview, NULL)))) pending = true;
+        }
+        if (pending && !restore_expired(job)) return -EAGAIN;
+        if (pending) restore_problem(job, "new workers", "cleanup", -ETIMEDOUT);
+        restore_document(job); restore_next(job, 4000);
+    }
+    const struct json *devices = jget(job->doc, "devices"), *nodes = jget(job->doc, "nodes");
+    paths = jget(job->doc, "paths");
+    if (job->restore_phase == 1) {
+        bool pending = false;
+        for (unsigned i = 0; i < devices->count; i++) {
+            if (job->profile_done[i]) continue;
+            struct device *device; const struct param_profile *profile;
+            int result = profile_choice(devices->items[i], &device, &profile);
+            if (!result && profile->active) { job->profile_done[i] = true; continue; }
+            if (!result && !job->profile_sent[i]) {
+                result = device_set_profile(device, profile->index); job->profile_sent[i] = true;
+                if (result > 0) result = 0; /* PipeWire may return a request sequence. */
+            }
+            if ((result == 0 || result == -EAGAIN || result == -ENOENT) && !restore_expired(job)) { pending = true; continue; }
+            restore_problem(job, "profile", jtext(devices->items[i], "name"), result ?: -ETIMEDOUT);
+            job->profile_done[i] = true;
+        }
+        if (pending) return -EAGAIN;
+        restore_next(job, 4000);
+    }
+    if (job->restore_phase == 2) {
+        bool pending = false;
+        for (unsigned i = 0; i < nodes->count; i++) {
+            if (job->route_done[i] || !jtext(nodes->items[i], "route")) continue;
+            struct node *node; const struct param_route *route;
+            int result = route_choice(nodes->items[i], &node, &route);
+            if (!result && route->active) { job->route_done[i] = true; continue; }
+            if (!result && !job->route_sent[i]) {
+                result = node_set_route(node, route->index); job->route_sent[i] = true;
+                if (result > 0) result = 0;
+            }
+            if ((result == 0 || result == -EAGAIN || result == -ENOENT) && !restore_expired(job)) { pending = true; continue; }
+            restore_problem(job, "route", jtext(nodes->items[i], "name"), result ?: -ETIMEDOUT);
+            job->route_done[i] = true;
+        }
+        if (pending) return -EAGAIN;
+        restore_next(job, 12000);
+    }
+    if (job->restore_phase == 3) {
+        bool pending = false;
+        for (unsigned i = 0; i < paths->count; i++) {
+            struct path_job *state = &job->paths[i]; if (state->ready) continue;
+            const struct json *path = paths->items[i]; const char *kind = jtext(path, "kind"), *name = jtext(path, "name");
+            int result = path_matches(path, error, size); error[0] = 0;
+            if (!result && managed_ready(kind, name)) { state->ready = true; continue; }
+            if (state->pid > 0 && managed_child_status(state->pid) != -EAGAIN) result = -EIO;
+            if (result < 0 && result != -EAGAIN) {
+                restore_problem(job, "path", name, result); state->ready = true; continue;
+            }
+            if (restore_expired(job)) { restore_problem(job, "path", name, -ETIMEDOUT); state->ready = true; continue; }
+            pending = true;
+            if (state->pid > 0 || managed_find(kind, name, NULL)) continue;
+            int idle = managed_worker_idle(kind, name);
+            if (idle < 0) { restore_problem(job, "worker lock", name, idle); state->ready = true; continue; }
+            if (!idle) continue;
+            const char *source = NULL, *destination = NULL; char *owned = NULL;
+            if (streq(kind, "send")) {
+                source = jtext(path, "source"); destination = jtext(path, "destination"); uint32_t src, dst;
+                if (resolve_node(source, &src) < 0 || resolve_node(destination, &dst) < 0
+                    || !graph_node_has_ports(src, PW_DIRECTION_OUTPUT) || !graph_node_has_ports(dst, PW_DIRECTION_INPUT)) continue;
+            } else if (streq(kind, "monitor")) source = jtext(path, "monitor_set");
+            else if (streq(kind, "effect")) {
+                source = jtext(path, "preset");
+                if (streq(source, "custom")) {
+                    result = effect_file(state, path, error, size); error[0] = 0;
+                    if (result < 0) { restore_problem(job, "path", name, result); state->ready = true; continue; }
+                    xasprintf(&owned, "@%s", state->temporary); source = owned;
+                }
+            }
+            state->pid = managed_spawn(kind, name, source, destination); free(owned);
+            if (state->pid < 0) { restore_problem(job, "path", name, state->pid); state->ready = true; continue; }
+            state->created = true;
+            return -EAGAIN;
+        }
+        if (pending) return -EAGAIN;
+        restore_next(job, 5000);
+    }
+    if (job->restore_phase == 4) {
+        bool pending = false;
+        for (unsigned i = 0; i < nodes->count; i++) {
+            if (job->node_done[i]) continue;
+            int result = apply_node_state(job, i, error, size); error[0] = 0;
+            if (!result) { job->node_done[i] = true; continue; }
+            if (result == -EAGAIN && !restore_expired(job)) { pending = true; continue; }
+            restore_problem(job, "state", jtext(nodes->items[i], "name"), result == -EAGAIN ? -ETIMEDOUT : result);
+            job->node_done[i] = true;
+        }
+        const struct json *configured = jget(job->doc, "configured_defaults");
+        bool defaults_match = true;
+        for (unsigned i = 0; configured && i < configured->count; i++) {
+            const struct json *value = configured->items[i];
+            enum default_metadata_key key = streq(value->key, "sink") ? DEFAULT_CONFIGURED_AUDIO_SINK : DEFAULT_CONFIGURED_AUDIO_SOURCE;
+            const char *current = pipewire_get_default(key);
+            if ((value->type == J_NULL && !current) || streq(value->text, current)) continue;
+            defaults_match = false;
+            if (!job->defaults_sent) {
+                bool ok = value->type == J_NULL ? pipewire_clear_default(key) : pipewire_set_default(key, value->text);
+                if (!ok) restore_problem(job, "default", value->key, -EIO);
+            }
+        }
+        job->defaults_sent = true;
+        if (!defaults_match && !restore_expired(job)) pending = true;
+        else if (!defaults_match) restore_problem(job, "defaults", "metadata", -ETIMEDOUT);
+        if (pending) return -EAGAIN;
+        restore_next(job, 4000);
+    }
+    if (job->restore_phase == 5) {
+        struct remove_links remove = {.job = job, .send = !job->remove_sent};
+        graph_foreach_link(remove_extra_link, &remove); job->remove_sent = true;
+        if (remove.pending && !restore_expired(job)) return -EAGAIN;
+        if (remove.pending || remove.result) restore_problem(job, "connections", "cleanup", remove.result ?: -ETIMEDOUT);
+        restore_next(job, 10000);
+    }
+    const struct json *links = jget(job->doc, "links");
+    if (job->restore_phase == 6) {
+        bool pending = false;
+        for (unsigned i = 0; i < links->count; i++) {
+            if (job->link_done[i]) continue;
+            uint32_t out, in; const struct json *saved = links->items[i];
+            int result = resolve_endpoint(jget(saved, "output"), PW_DIRECTION_OUTPUT, &out);
+            if (!result) result = resolve_endpoint(jget(saved, "input"), PW_DIRECTION_INPUT, &in);
+            if (result < 0) { restore_problem(job, "connection", jtext(jget(saved, "output"), "node"), result); job->link_done[i] = true; continue; }
+            const struct graph_link *link = graph_link_between(out, in);
+            if (link && link->info->state >= PW_LINK_STATE_PAUSED) { job->link_done[i] = true; continue; }
+            if (link && link->info->state == PW_LINK_STATE_ERROR) result = -EIO;
+            else if (restore_expired(job)) result = -ETIMEDOUT;
+            else if (!job->link_sent[i]) {
+                result = graph_connect_saved(out, in, jtext(saved, "route_rule"), jtext(saved, "rule_set"), jtext(saved, "batch"));
+                job->link_sent[i] = true;
+                if (!result) return -EAGAIN;
+            }
+            if (result < 0) { restore_problem(job, "connection", jtext(jget(saved, "output"), "node"), result); job->link_done[i] = true; }
+            else pending = true;
+        }
+        if (pending) return -EAGAIN;
+        /* Stream/default policy can update levels while reconnecting. Check
+         * the captured values again after the graph has settled. */
+        memset(job->node_done, 0, (nodes->count + 1) * sizeof(bool));
+        memset(job->node_sent, 0, (nodes->count + 1) * sizeof(bool));
+        restore_next(job, 3000);
+    }
+    if (job->restore_phase == 7) {
+        bool pending = false;
+        for (unsigned i = 0; i < nodes->count; i++) {
+            if (job->node_done[i]) continue;
+            int result = apply_node_state(job, i, error, size); error[0] = 0;
+            if (!result) continue;
+            if (result == -EAGAIN && !restore_expired(job)) { pending = true; continue; }
+            restore_problem(job, "final state", jtext(nodes->items[i], "name"), result == -EAGAIN ? -ETIMEDOUT : result);
+            job->node_done[i] = true;
+        }
+        /* An unavailable configured preference (for example a unplugged
+         * monitor) can leave policy's last effective default pointing at the
+         * destination scene. Restore that separately without replacing the
+         * user's configured preference or inventing one when it was unset. */
+        const struct json *defaults = jget(job->doc, "defaults");
+        for (unsigned i = 0; i < defaults->count && i < 2; i++) {
+            if (job->effective_done[i]) continue;
+            const struct json *value = defaults->items[i];
+            enum default_metadata_key key = streq(value->key, "sink") ? DEFAULT_AUDIO_SINK : DEFAULT_AUDIO_SOURCE;
+            const char *current = pipewire_get_default(key);
+            uint32_t id;
+            int result = value->type == J_STRING ? resolve_node(value->text, &id) : 0;
+            if (result < 0) { restore_problem(job, "effective default", value->key, result); job->effective_done[i] = true; continue; }
+            if ((value->type == J_NULL && !current) || streq(value->text, current)) continue;
+            if (restore_expired(job)) { restore_problem(job, "effective default", value->key, -ETIMEDOUT); job->effective_done[i] = true; continue; }
+            pending = true;
+            if (scene_now_ms() >= job->effective_retry) {
+                bool ok = value->type == J_NULL ? pipewire_clear_default(key) : pipewire_set_default(key, value->text);
+                if (!ok) { restore_problem(job, "effective default", value->key, -EIO); job->effective_done[i] = true; }
+            }
+        }
+        if (scene_now_ms() >= job->effective_retry) job->effective_retry = scene_now_ms() + 200;
+        if (pending) { job->settled_since = 0; return -EAGAIN; }
+        /* Default selection and cached Props can be replayed later than the
+         * first successful observation. Continue checking successful objects
+         * for a stable window; failed objects remain independently skipped
+         * and the overall recovery deadline remains bounded. */
+        if (!job->settled_since) job->settled_since = scene_now_ms();
+        if (scene_now_ms() - job->settled_since < 600 && !restore_expired(job)) return -EAGAIN;
+        int result = complete_edit_recovery(job);
+        if (result < 0) restore_problem(job, "recovery ledger", "previous scene", result);
+        job->restore_phase++;
+    }
+    job->finished = job->rolled_back = true;
+    if (!job->restore_failed) snprintf(error, size, "%s; previous scene state restored", job->failure_message);
+    else snprintf(error, size, "%s; rollback incomplete (%u issues): %s; pre-load snapshot retained",
+                  job->failure_message, job->restore_failed, job->restore_message);
+    return job->failure;
+}
 int scene_step(struct scene_job *job,char *error,size_t size) {
+    if (job && job->restoring) return restore_scene(job, error, size);
+    if (job && job->before && !job->backup_saved) {
+        char *filename = scene_backup_filename();
+        int result = filename ? write_document(filename, job->before, error, size) : -errno;
+        free(filename);
+        if (result < 0) { job->finished = true; return result; }
+        job->backup_saved = true;
+    }
     int result;
     if(job&&job->edit_pending_error){result=job->edit_pending_error;job->edit_pending_error=0;snprintf(error,size,"%s",job->edit_error);}
     else result=scene_step_inner(job,error,size);
-    if(!job||!job->edit_name)return result;
+    if (!job || !job->edit_name) {
+        if (job && result < 0 && result != -EAGAIN && job->changed && job->before) {
+            begin_restore(job, result, error); error[0] = 0; return -EAGAIN;
+        }
+        if (job && result != -EAGAIN) job->finished = true;
+        return result;
+    }
     if(result==-EAGAIN&&time(NULL)>=job->edit_deadline){result=-ETIMEDOUT;snprintf(error,size,"chain edit timed out");}
     if(!result && job->edit_failure){job->rolled_back=true;snprintf(error,size,"%s; original chain restored",job->edit_error);return job->edit_failure;}
     if(result>=0||result==-EAGAIN||!job->committed||job->edit_failure)return result;
@@ -1272,7 +1778,7 @@ int scene_step(struct scene_job *job,char *error,size_t size) {
     }
     jfree(job->doc);job->doc=jclone(job->snapshot);
     free(job->paths);job->paths=NULL;free(job->affected);job->affected=NULL;
-    free(job->node_sent);job->node_sent=NULL;free(job->route_sent);job->route_sent=NULL;free(job->link_sent);job->link_sent=NULL;
+    free(job->node_sent);job->node_sent=NULL;free(job->node_retry);job->node_retry=NULL;free(job->route_sent);job->route_sent=NULL;free(job->link_sent);job->link_sent=NULL;
     job->phase=0;job->replace_phase=0;job->prepared=false;job->committed=false;job->defaults_sent=false;job->remove_sent=false;
     job->activated=false;job->edit_deadline=time(NULL)+15;
     error[0]=0;return -EAGAIN;
@@ -1291,9 +1797,407 @@ void scene_job_free(struct scene_job *job, bool cancel) {
         if (state->temporary) { unlink(state->temporary); free(state->temporary); }
     }
     close(job->lock_fd);
-    free(job->paths); free(job->node_sent); free(job->link_sent); free(job->profile_sent); free(job->route_sent); free(job->skip_devices);
+    free(job->paths); free(job->node_sent); free(job->node_retry); free(job->link_sent); free(job->profile_sent); free(job->route_sent); free(job->skip_devices);
     free(job->affected);free(job->edit_name);
-    jfree(job->doc); jfree(job->snapshot); free(job->name); free(job);
+    free(job->profile_done); free(job->route_done); free(job->node_done); free(job->link_done);
+    jfree(job->doc); jfree(job->snapshot); jfree(job->before); free(job->name); free(job);
+}
+
+/* Preview and execution share the path-matching/replacement and endpoint
+ * helpers. A preview owns documents, never PipeWire proxies or workers. */
+struct scene_plan {
+    struct json *doc, *before;
+    char *name;
+    bool backup;
+    struct scene_change *changes;
+    unsigned count, blocked;
+    struct path_job *paths;
+    uint64_t identity, rules_identity;
+};
+const char *scene_change_name(enum scene_change_kind kind) {
+    static const char *names[] = {"Hardware profile", "Hardware route", "Add path", "Replace path", "Recreate node",
+        "Channel volume", "Mute", "Effect parameter", "Stream target", "Default device", "Add connection", "Remove connection", "Notice", "Remove path"};
+    return (unsigned)kind < sizeof(names) / sizeof(names[0]) ? names[kind] : "Notice";
+}
+static void plan_change(struct scene_plan *plan, enum scene_change_kind kind, const char *subject,
+                        const char *parameter, const char *before, const char *after, bool blocking) {
+    plan->changes = xreallocarray(plan->changes, plan->count + 1, sizeof(*plan->changes));
+    plan->changes[plan->count++] = (struct scene_change){.kind = kind, .subject = xstrdup(subject),
+        .parameter = xstrdup(parameter), .before = xstrdup(before), .after = xstrdup(after), .blocking = blocking};
+    plan->blocked += blocking;
+}
+static void plan_number(struct scene_plan *plan, enum scene_change_kind kind, const char *subject,
+                        const char *parameter, const struct json *before, const struct json *after, const char *unit) {
+    char old[64] = "absent", next[64];
+    if (before) snprintf(old, sizeof(old), "%.6g%s", before->number, unit);
+    snprintf(next, sizeof(next), "%.6g%s", after->number, unit);
+    plan_change(plan, kind, subject, parameter, old, next, false);
+}
+static const struct json *named_item(const struct json *array, const char *name) {
+    for (unsigned i = 0; array && i < array->count; i++) if (streq(jtext(array->items[i], "name"), name)) return array->items[i];
+    return NULL;
+}
+static const struct json *saved_path(const struct json *doc, const struct json *path) {
+    const struct json *paths = jget(doc, "paths");
+    for (unsigned i = 0; i < paths->count; i++) if (streq(jtext(path, "kind"), jtext(paths->items[i], "kind"))
+        && streq(jtext(path, "name"), jtext(paths->items[i], "name"))) return paths->items[i];
+    return NULL;
+}
+static char *path_description(const struct json *path) {
+    if (!path) return xstrdup("absent");
+    const char *kind = jtext(path, "kind");
+    if (streq(kind, "effect")) {
+        struct effect_chain chain; const char *spec = jtext(path, "chain");
+        if (spec && !effect_chain_parse(spec, &chain)) {
+            unsigned count; const struct effect_processor *processors = effect_processors(&count);
+            char *result = xstrdup("");
+            for (unsigned i = 0; i < chain.count; i++) {
+                char *next; xasprintf(&next, "%s%s%s", result, i ? " -> " : "", processors[chain.stages[i].processor].name);
+                free(result); result = next;
+            }
+            if (!chain.count) { free(result); result = xstrdup("empty chain"); }
+            return result;
+        }
+        return xstrdup(jtext(path, "preset"));
+    }
+    if (streq(kind, "send")) {
+        char *result; xasprintf(&result, "%s -> %s", jtext(path, "source"), jtext(path, "destination")); return result;
+    }
+    return xstrdup(kind);
+}
+static bool profile_changes(const struct scene_plan *plan, const char *name) {
+    const struct json *next = named_item(jget(plan->doc, "devices"), name), *old = named_item(jget(plan->before, "devices"), name);
+    return next && (!old || !streq(jtext(old, "profile"), jtext(next, "profile")));
+}
+static bool recreated_node(const struct scene_plan *plan, const char *name) {
+    int owner = path_owner(plan->doc, name);
+    if (owner >= 0 && plan->paths[owner].replace) return true;
+    const struct json *before = named_item(jget(plan->before, "nodes"), name);
+    return before && profile_changes(plan, jtext(before, "device"));
+}
+static bool expected_node(const struct scene_plan *plan, const char *name) {
+    const struct json *saved = named_item(jget(plan->doc, "nodes"), name);
+    return path_owner(plan->doc, name) >= 0 || (saved && jtext(saved, "device") && profile_changes(plan, jtext(saved, "device")));
+}
+static bool removed_node(const struct scene_plan *plan, const char *name) {
+    return plan->backup && path_owner(plan->before, name) >= 0 && path_owner(plan->doc, name) < 0;
+}
+static bool link_same(const struct json *left, const struct json *right) {
+    return jequal(jget(left, "output"), jget(right, "output")) && jequal(jget(left, "input"), jget(right, "input"));
+}
+static bool has_saved_link(const struct json *doc, const struct json *link) {
+    const struct json *links = jget(doc, "links");
+    for (unsigned i = 0; i < links->count; i++) if (link_same(link, links->items[i])) return true;
+    return false;
+}
+static bool removed_link(const struct scene_plan *plan, const struct json *link) {
+    const char *out = jtext(jget(link, "output"), "node"), *in = jtext(jget(link, "input"), "node");
+    return !has_saved_link(plan->doc, link) && ((node_index(plan->doc, out) >= 0 && node_index(plan->doc, in) >= 0)
+        || recreated_node(plan, out) || recreated_node(plan, in) || removed_node(plan, out) || removed_node(plan, in));
+}
+static char *link_description(const struct json *link) {
+    char *result; xasprintf(&result, "%s:%s -> %s:%s", jtext(jget(link, "output"), "node"), jtext(jget(link, "output"), "port"),
+        jtext(jget(link, "input"), "node"), jtext(jget(link, "input"), "port")); return result;
+}
+static uint64_t text_hash(uint64_t hash, const char *text) {
+    for (const unsigned char *p = (const unsigned char *)(text ?: ""); *p; p++) { hash ^= *p; hash *= 1099511628211ull; }
+    return (hash ^ 255) * 1099511628211ull;
+}
+static void identity_node(const struct graph_node *node, void *data) {
+    if (!graph_node_is_audio(node)) return;
+    uint64_t hash = text_hash(1469598103934665603ull, "node");
+    hash = text_hash(hash, dict_get(&node->props, PW_KEY_OBJECT_SERIAL));
+    *(uint64_t *)data ^= text_hash(hash, graph_node_name(node->id));
+}
+static void identity_port(const struct graph_port *port, void *data) {
+    if (!graph_port_is_audio(port)) return;
+    uint64_t hash = text_hash(1469598103934665603ull, "port");
+    hash = text_hash(hash, dict_get(&port->props, PW_KEY_OBJECT_SERIAL));
+    hash = text_hash(hash, dict_get(&port->props, PW_KEY_PORT_NAME));
+    *(uint64_t *)data ^= text_hash(hash, graph_node_name(port->node_id));
+}
+static void identity_device(struct device *device, void *data) {
+    uint64_t hash = text_hash(1469598103934665603ull, "device");
+    hash = text_hash(hash, device_serial(device));
+    *(uint64_t *)data ^= text_hash(hash, dict_get(device_properties(device), PW_KEY_DEVICE_NAME));
+}
+static uint64_t graph_identity(void) {
+    uint64_t result = pipewire_server_cookie();
+    graph_foreach_node(identity_node, &result); graph_foreach_port(identity_port, &result);
+    pipewire_foreach_device(identity_device, &result); return result;
+}
+static uint64_t rules_identity(const struct route_rule *rules, unsigned count) {
+    uint64_t result = 1469598103934665603ull;
+    for (unsigned i = 0; i < count; i++) {
+        const struct route_rule *r = &rules[i];
+        result = text_hash(result, r->name); result = text_hash(result, r->output); result = text_hash(result, r->input);
+        result = text_hash(result, r->group);
+        for (unsigned f = 0; f < r->n_fallbacks; f++) result = text_hash(result, r->fallbacks[f]);
+        char flags[96]; snprintf(flags, sizeof(flags), "%u:%u:%d:%u", r->enabled, r->glob, r->priority, r->switch_delay_ms);
+        result = text_hash(result, flags);
+    }
+    return result ^ route_rules_running();
+}
+static void preview_paths(struct scene_plan *plan) {
+    const struct json *paths = jget(plan->doc, "paths");
+    plan->paths = xcalloc(paths->count + 1, sizeof(*plan->paths));
+    for (unsigned i = 0; i < paths->count; i++) {
+        char error[256] = {0}; const struct json *path = paths->items[i];
+        int result = path_matches(path, error, sizeof(error));
+        if (result == -EEXIST && path_can_replace(path)) plan->paths[i].replace = true;
+        else if (result < 0) plan_change(plan, SCENE_WARNING, jtext(path, "name"), NULL, NULL, error[0] ? error : strerror(-result), true);
+    }
+    dependent_replacements(plan->doc, plan->paths);
+    for (unsigned i = 0; i < paths->count; i++) {
+        const struct json *path = paths->items[i], *old = saved_path(plan->before, path);
+        if (old && !plan->paths[i].replace) continue;
+        char *before = path_description(old), *after = path_description(path), *name;
+        xasprintf(&name, "%s %s", jtext(path, "kind"), jtext(path, "name"));
+        plan_change(plan, old ? SCENE_PATH_REPLACE : SCENE_PATH_ADD, name, NULL, before, after, false);
+        free(before); free(after); free(name);
+    }
+    const struct json *old_paths = jget(plan->before, "paths");
+    for (unsigned i = 0; plan->backup && i < old_paths->count; i++) {
+        const struct json *path = old_paths->items[i];
+        if (saved_path(plan->doc, path)) continue;
+        char *before = path_description(path), *name;
+        xasprintf(&name, "%s %s", jtext(path, "kind"), jtext(path, "name"));
+        plan_change(plan, SCENE_PATH_REMOVE, name, NULL, before, "absent", false); free(name); free(before);
+    }
+}
+static void preview_states(struct scene_plan *plan) {
+    const struct json *devices = jget(plan->doc, "devices"), *nodes = jget(plan->doc, "nodes");
+    for (unsigned i = 0; devices && i < devices->count; i++) {
+        const struct json *saved = devices->items[i], *before = named_item(jget(plan->before, "devices"), jtext(saved, "name"));
+        if (profile_changes(plan, jtext(saved, "name"))) plan_change(plan, SCENE_PROFILE, jtext(saved, "name"), NULL,
+            jtext(before, "profile"), jtext(saved, "profile"), false);
+        struct device *device; const struct param_profile *profile;
+        int result = profile_choice(saved, &device, &profile);
+        if (result < 0) plan_change(plan, SCENE_WARNING, jtext(saved, "name"), "profile", NULL, strerror(-result), true);
+    }
+    for (unsigned i = 0; i < nodes->count; i++) {
+        const struct json *saved = nodes->items[i], *before = named_item(jget(plan->before, "nodes"), jtext(saved, "name"));
+        const char *name = jtext(saved, "name"), *device = jtext(saved, "device");
+        int owner = path_owner(plan->doc, name), device_index = saved_device_index(plan->doc, device);
+        bool recreate = recreated_node(plan, name);
+        if (!before) {
+            bool expected = owner >= 0 || (device && profile_changes(plan, device));
+            plan_change(plan, expected ? SCENE_NODE_ADD : SCENE_WARNING, name, NULL, "absent", expected ? "create" : "required node is absent", !expected);
+        } else if (recreate) plan_change(plan, SCENE_NODE_ADD, name, NULL, "present", "recreate", false);
+        if (device_index >= 0 && streq(jtext(jget(plan->doc, "devices")->items[device_index], "profile"), "off"))
+            plan_change(plan, SCENE_WARNING, name, "profile", NULL, "off profile cannot provide the scene's audio node", true);
+        if (before && !streq(jtext(saved, "class"), jtext(before, "class")))
+            plan_change(plan, SCENE_WARNING, name, NULL, jtext(before, "class"), "media class differs", true);
+        uint32_t live_id;
+        if (owner >= 0 && !resolve_node(name, &live_id)) {
+            const struct graph_node *live = graph_node_find(live_id);
+            const struct json *path = jget(plan->doc, "paths")->items[owner];
+            if (!streq(dict_get(&live->props, "pipemixer.managed"), "1")
+                || !streq(dict_get(&live->props, "pipemixer.kind"), jtext(path, "kind"))
+                || !streq(dict_get(&live->props, "pipemixer.group"), jtext(path, "name")))
+                plan_change(plan, SCENE_WARNING, name, NULL, NULL, "node name is already in use", true);
+        }
+        const char *route = jtext(saved, "route");
+        if (route && (!before || !streq(route, jtext(before, "route"))))
+            plan_change(plan, SCENE_ROUTE, name, NULL, jtext(before, "route"), route, false);
+        if (route && before && !recreate) {
+            struct node *node; const struct param_route *choice; int result = route_choice(saved, &node, &choice);
+            if (result < 0) plan_change(plan, SCENE_WARNING, name, "route", NULL, strerror(-result), true);
+        }
+        const struct json *channels = jget(saved, "channels"), *old_channels = jget(before, "channels");
+        for (unsigned c = 0; c < channels->count; c++) {
+            const struct json *channel = channels->items[c], *old = named_item(old_channels, jtext(channel, "name"));
+            const struct json *next = jget(channel, "volume"), *value = jget(old, "volume");
+            if (!value || fabs(next->number - value->number) > .01) plan_number(plan, SCENE_VOLUME, name, jtext(channel, "name"), value, next, "%");
+        }
+        if (!before || jget(saved, "mute")->boolean != jget(before, "mute")->boolean)
+            plan_change(plan, SCENE_MUTE, name, NULL, before ? jget(before, "mute")->boolean ? "on" : "off" : NULL,
+                jget(saved, "mute")->boolean ? "on" : "off", false);
+        const struct json *params = jget(saved, "params"), *old_params = jget(before, "params");
+        struct effect_chain desired_chain;
+        const char *spec = owner >= 0 ? jtext(jget(plan->doc, "paths")->items[owner], "chain") : NULL;
+        bool editable = spec && !effect_chain_parse(spec, &desired_chain);
+        for (unsigned c = 0; c < params->count; c++) {
+            const struct json *p = params->items[c], *old = named_item(old_params, jtext(p, "name"));
+            const struct json *next = jget(p, "value"), *value = jget(old, "value");
+            if (!value || fabs(next->number - value->number) > 1e-6 * fmax(1, fabs(next->number)))
+                plan_number(plan, SCENE_PARAMETER, name, jtext(p, "name"), value, next, "");
+            if (editable) {
+                double minimum, maximum, def;
+                if (!effect_chain_control(&desired_chain, jtext(p, "name"), &minimum, &maximum, &def)
+                    || next->number < minimum || next->number > maximum)
+                    plan_change(plan, SCENE_WARNING, name, jtext(p, "name"), NULL, "parameter is unavailable or outside its range", true);
+            }
+        }
+        const char *target = jtext(saved, "target"), *old_target = jtext(before, "target");
+        if (target && (!old_target || !streq(target, old_target))) plan_change(plan, SCENE_TARGET, name, NULL,
+            old_target && *old_target ? old_target : "system default", *target ? target : "system default", false);
+        if (before && !recreate) {
+            uint32_t id; int result = resolve_node(name, &id); float volumes[SPA_AUDIO_MAX_CHANNELS]; char error[256] = {0};
+            if (!result) result = desired_volumes(saved, node_get_params(node_lookup(id)), volumes, error, sizeof(error));
+            if (!result && params->count) {
+                const char *names[params->count]; double values[params->count]; param_values(params, names, values);
+                result = graph_validate_controls(id, names, values, params->count);
+            }
+            if (result < 0) plan_change(plan, SCENE_WARNING, name, NULL, NULL, error[0] ? error : strerror(-result), true);
+        }
+    }
+    const struct json *defaults = jget(plan->doc, "defaults"), *old = jget(plan->before, "defaults");
+    for (unsigned i = 0; i < defaults->count; i++) {
+        const struct json *value = defaults->items[i], *before = jget(old, value->key);
+        if (value->type == J_NULL && !plan->backup) continue;
+        if (!jequal(value, before)) plan_change(plan, SCENE_DEFAULT, value->key, NULL, before ? before->text : NULL, value->text, false);
+        if (value->type == J_STRING) {
+            const struct json *node = named_item(nodes, value->text);
+            if (!node || !streq(jtext(node, "class"), streq(value->key, "sink") ? "Audio/Sink" : "Audio/Source"))
+                plan_change(plan, SCENE_WARNING, value->text, value->key, NULL, "default device has an incompatible media class", true);
+        }
+    }
+    if (plan->backup) {
+        const struct json *configured = jget(plan->doc, "configured_defaults"), *old_configured = jget(plan->before, "configured_defaults");
+        for (unsigned i = 0; configured && i < configured->count; i++) {
+            const struct json *value = configured->items[i], *before = jget(old_configured, value->key);
+            if (!jequal(value, before)) plan_change(plan, SCENE_DEFAULT, value->key, "configured preference", before ? before->text : NULL, value->text, false);
+        }
+    }
+}
+static void preview_links(struct scene_plan *plan, const struct route_rule *rules, const struct route_rule_pair *pairs, unsigned n_pairs) {
+    const struct json *old_links = jget(plan->before, "links"), *links = jget(plan->doc, "links");
+    for (unsigned i = 0; i < old_links->count; i++) {
+        const struct json *link = old_links->items[i];
+        if (!removed_link(plan, link)) continue;
+        char *subject = link_description(link);
+        plan_change(plan, SCENE_LINK_REMOVE, subject, NULL, "connected", "disconnected", false);
+        uint32_t output, input;
+        if (!resolve_endpoint(jget(link, "output"), PW_DIRECTION_OUTPUT, &output) && !resolve_endpoint(jget(link, "input"), PW_DIRECTION_INPUT, &input))
+            for (unsigned p = 0; p < n_pairs; p++) if (pairs[p].output == output && pairs[p].input == input && pairs[p].selected && pairs[p].available)
+                plan_change(plan, SCENE_WARNING, subject, rules[pairs[p].rule].name, NULL,
+                    route_rules_running() ? "automatic rule may reconnect after loading" : "automatic rule matches; engine stopped", false);
+        free(subject);
+    }
+    for (unsigned i = 0; i < links->count; i++) {
+        const struct json *link = links->items[i];
+        bool existed = has_saved_link(plan->before, link), recreate = recreated_node(plan, jtext(jget(link, "output"), "node"))
+            || recreated_node(plan, jtext(jget(link, "input"), "node"));
+        if (!existed || recreate) {
+            char *subject = link_description(link);
+            plan_change(plan, SCENE_LINK_ADD, subject, NULL, existed ? "connected" : "disconnected", recreate ? "reconnect" : "connected", false);
+            free(subject);
+        }
+        if (!recreate) {
+            const char *ends[] = {"output", "input"};
+            for (unsigned e = 0; e < 2; e++) {
+                const struct json *end = jget(link, ends[e]); int owner = path_owner(plan->doc, jtext(end, "node")); uint32_t port;
+                /* Absent managed paths expose their ports only after creation. */
+                if ((owner >= 0 || expected_node(plan, jtext(end, "node")))
+                    && !named_item(jget(plan->before, "nodes"), jtext(end, "node"))) continue;
+                int result = resolve_endpoint(end, e ? PW_DIRECTION_INPUT : PW_DIRECTION_OUTPUT, &port);
+                if (result < 0) plan_change(plan, SCENE_WARNING, jtext(end, "node"), jtext(end, "port"), NULL, "required port is absent or ambiguous", true);
+            }
+        }
+    }
+}
+static void merge_named(struct json *into, const struct json *from) {
+    for (unsigned i = 0; from && i < from->count; i++) {
+        for (unsigned n = 0; n < into->count; n++) if (streq(jtext(into->items[n], "name"), jtext(from->items[i], "name"))) {
+            jremove(into, n); break;
+        }
+        jadd(into, NULL, jclone(from->items[i]));
+    }
+}
+static void preview_feedback(struct scene_plan *plan) {
+    /* Include surviving external paths, which are absent from the scene file,
+     * when checking the eventual graph. Runtime validation still runs after
+     * worker/port enumeration and rollback handles asynchronous failures. */
+    struct json *combined = jclone(plan->before);
+    struct json *nodes = jget(combined, "nodes"), *paths = jget(combined, "paths"), *links = jget(combined, "links");
+    for (unsigned i = nodes->count; i > 0; i--) if (removed_node(plan, jtext(nodes->items[i - 1], "name"))) jremove(nodes, i - 1);
+    for (unsigned i = paths->count; i > 0; i--) if (plan->backup && !saved_path(plan->doc, paths->items[i - 1])) jremove(paths, i - 1);
+    for (unsigned i = links->count; i > 0; i--) if (removed_link(plan, links->items[i - 1])) jremove(links, i - 1);
+    merge_named(nodes, jget(plan->doc, "nodes")); merge_named(jget(combined, "devices"), jget(plan->doc, "devices"));
+    const struct json *next_paths = jget(plan->doc, "paths"), *next_links = jget(plan->doc, "links");
+    for (unsigned i = 0; i < next_paths->count; i++) {
+        const struct json *old = saved_path(combined, next_paths->items[i]);
+        for (unsigned n = 0; old && n < paths->count; n++) if (paths->items[n] == old) { jremove(paths, n); break; }
+        jadd(paths, NULL, jclone(next_paths->items[i]));
+    }
+    for (unsigned i = 0; i < next_links->count; i++) if (!has_saved_link(combined, next_links->items[i])) jadd(links, NULL, jclone(next_links->items[i]));
+    char error[256]; int result = validate_schema(combined, error, sizeof(error));
+    if (result == -ELOOP) plan_change(plan, SCENE_WARNING, "audio graph", NULL, NULL, "surviving external paths would create a feedback loop", true);
+    jfree(combined);
+}
+struct scene_plan *scene_preview(const char *name, bool backup, char *error, size_t size) {
+    struct json *doc = read_scene_source(name, backup, error, size); if (!doc) return NULL;
+    int lock = scene_lock(true);
+    if (lock < 0) { jfree(doc); errno = -lock; fail(error, size, errno, "another scene is being loaded"); return NULL; }
+    struct json *before = capture_scene(error, size);
+    if (!before) { int code = errno; jfree(doc); close(lock); errno = code; return NULL; }
+    struct scene_plan *plan = xcalloc(1, sizeof(*plan));
+    plan->doc = doc; plan->before = before; plan->name = xstrdup(backup ? "@backup" : name); plan->backup = backup;
+    plan->identity = graph_identity();
+    preview_paths(plan); preview_states(plan);
+    struct route_rule *rules = NULL; unsigned count = 0, n_pairs = 0; struct route_rule_pair *pairs = NULL;
+    int result = route_rules_load(&rules, &count, error, size);
+    if (!result) { plan->rules_identity = rules_identity(rules, count); result = route_rules_pairs(rules, count, &pairs, &n_pairs); }
+    if (result < 0) plan_change(plan, SCENE_WARNING, "automatic routing", NULL, NULL, "routing rule status unavailable", false);
+    preview_links(plan, rules, pairs, n_pairs);
+    preview_feedback(plan);
+    route_rules_free(rules, count); free(pairs); close(lock); error[0] = 0;
+    return plan;
+}
+void scene_plan_free(struct scene_plan *plan) {
+    if (!plan) return;
+    for (unsigned i = 0; i < plan->count; i++) {
+        struct scene_change *c = &plan->changes[i]; free((char *)c->subject); free((char *)c->parameter); free((char *)c->before); free((char *)c->after);
+    }
+    free(plan->changes); free(plan->paths); free(plan->name); jfree(plan->doc); jfree(plan->before); free(plan);
+}
+unsigned scene_plan_count(const struct scene_plan *plan) { return plan ? plan->count : 0; }
+unsigned scene_plan_blocked(const struct scene_plan *plan) { return plan ? plan->blocked : 0; }
+const char *scene_plan_name(const struct scene_plan *plan) { return plan ? plan->name : ""; }
+const struct scene_change *scene_plan_change(const struct scene_plan *plan, unsigned index) { return plan && index < plan->count ? &plan->changes[index] : NULL; }
+struct scene_job *scene_plan_apply(const struct scene_plan *plan, char *error, size_t size) {
+    if (!plan || plan->blocked) { errno = EINVAL; fail(error, size, errno, "scene preview has unresolved requirements"); return NULL; }
+    int lock = scene_lock(false);
+    if (lock < 0) { errno = -lock; fail(error, size, errno, "another scene is being loaded"); return NULL; }
+    struct json *before = capture_scene(error, size);
+    if (!before) { int code = errno; close(lock); errno = code; return NULL; }
+    struct json *current = read_scene_source(plan->name, plan->backup, error, size);
+    struct route_rule *rules = NULL; unsigned count = 0; char rule_error[256] = {0};
+    int result = route_rules_load(&rules, &count, rule_error, sizeof(rule_error));
+    bool stale = !current || !jequal(plan->before, before) || !jequal(plan->doc, current)
+        || plan->identity != graph_identity() || (plan->rules_identity && (result < 0 || plan->rules_identity != rules_identity(rules, count)));
+    route_rules_free(rules, count); jfree(current);
+    if (stale) {
+        jfree(before); close(lock); errno = ESTALE;
+        fail(error, size, errno, "audio state or scene changed; refresh the preview"); return NULL;
+    }
+    result = check_external_nodes(plan->doc, error, size);
+    if (result < 0) { jfree(before); close(lock); errno = -result; return NULL; }
+    return new_scene_job(jclone(plan->doc), before, plan->name, false, plan->backup, lock);
+}
+void scene_plan_print(const struct scene_plan *plan, bool json) {
+    if (json) {
+        char *name = json_quote(plan->name);
+        printf("{\"scene\":%s,\"ready\":%s,\"blocking_issues\":%u,\"changes\":[", name, plan->blocked ? "false" : "true", plan->blocked); free(name);
+        for (unsigned i = 0; i < plan->count; i++) {
+            const struct scene_change *c = &plan->changes[i];
+            char *kind = json_quote(scene_change_name(c->kind)), *subject = c->subject ? json_quote(c->subject) : xstrdup("null"),
+                *parameter = c->parameter ? json_quote(c->parameter) : xstrdup("null"),
+                *before = c->before ? json_quote(c->before) : xstrdup("null"), *after = c->after ? json_quote(c->after) : xstrdup("null");
+            printf("%s{\"kind\":%s,\"subject\":%s,\"parameter\":%s,\"before\":%s,\"after\":%s,\"blocking\":%s}",
+                i ? "," : "", kind, subject, parameter, before, after, c->blocking ? "true" : "false");
+            free(kind); free(subject); free(parameter); free(before); free(after);
+        }
+        puts("]}");
+    } else {
+        printf("Scene %s: %u changes, %u blocking requirements\n", plan->name, plan->count, plan->blocked);
+        for (unsigned i = 0; i < plan->count; i++) {
+            const struct scene_change *c = &plan->changes[i];
+            printf("%s%s: %s%s%s | %s -> %s\n", c->blocking ? "! " : "", scene_change_name(c->kind), c->subject ?: "", c->parameter ? " / " : "",
+                c->parameter ?: "", c->before ?: "-", c->after ?: "-");
+        }
+    }
 }
 
 /* Active recovery is a volatile, configuration-scoped snapshot plus a ledger
@@ -1420,7 +2324,7 @@ static struct json *read_recovery(char *error, size_t size) {
     if (!doc) return NULL;
     const struct json *snapshot = jget(doc, "snapshot"), *version = jget(doc, "version");
     bool valid = streq(jtext(doc, "format"), "pipemixer.recovery") && typed(version, J_NUMBER) && (version->number == 1 || version->number == 2)
-        && managed_valid_name(jtext(doc, "scene")) && validate_schema((struct json *)snapshot, error, size) == 0;
+        && (managed_valid_name(jtext(doc, "scene")) || streq(jtext(doc, "scene"), "@backup")) && validate_schema((struct json *)snapshot, error, size) == 0;
     static const char *keys[] = {"serials", "targets", "paths", "links"}, *sources[] = {"nodes", "nodes", "paths", "links"};
     for (unsigned k = 0; valid && k < 4; k++) {
         const struct json *items = jget(doc, keys[k]);
@@ -1512,7 +2416,10 @@ static int complete_edit_recovery(struct scene_job *job) {
     const struct json *saved=jget(doc,"snapshot"),*nodes=jget(saved,"nodes"),*paths=jget(saved,"paths"),*links=jget(saved,"links"),*defaults=jget(saved,"defaults");
     for(unsigned i=0;i<nodes->count;i++) {
         const struct json *node=nodes->items[i];int current=node_index(job->doc,jtext(node,"name")),target=node_index(job->doc,jtext(node,"target"));
-        if(current>=0&&job->affected[current])complete_item(jget(doc,"serials")->items[i],node_serial(jtext(node,"name")));
+        if(current>=0&&job->affected[current]) {
+            complete_item(jget(doc,"serials")->items[i],node_serial(jtext(node,"name")));
+            if(job->restoring)complete_item(jget(doc,"routes")->items[i],node_serial(jtext(node,"name")));
+        }
         if((current>=0&&job->affected[current])||(target>=0&&job->affected[target])){char *token=target_token(node);complete_item(jget(doc,"targets")->items[i],token);free(token);}
     }
     for(unsigned i=0;i<paths->count;i++) {
@@ -1524,6 +2431,14 @@ static int complete_edit_recovery(struct scene_job *job) {
         if((out>=0&&job->affected[out])||(in>=0&&job->affected[in])){char *token=link_token(link);complete_item(jget(doc,"links")->items[i],token);free(token);}
     }
     for(unsigned i=0;i<defaults->count;i++){const struct json *value=defaults->items[i];if(value->type!=J_STRING)continue;int index=node_index(job->doc,value->text);if(index>=0&&job->affected[index])complete_item(jget(jget(doc,"defaults"),value->key),node_serial(value->text));}
+    if(job->restoring) {
+        const struct json *devices=jget(saved,"devices");
+        for(unsigned i=0;devices&&i<devices->count;i++) {
+            struct device *device=NULL;
+            if(resolve_device(jtext(devices->items[i],"name"),&device)==0)
+                complete_item(jget(doc,"devices")->items[i],device_serial(device));
+        }
+    }
     int result=write_recovery(doc);jfree(doc);return result;
 }
 static void recovery_reload(struct scene_recovery *recovery) {

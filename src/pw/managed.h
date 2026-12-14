@@ -7,6 +7,8 @@ bool managed_valid_name(const char *name);
 const struct graph_node *managed_find(const char *kind, const char *name, const char *role);
 bool managed_ready(const char *kind, const char *name);
 int managed_remove(const char *kind, const char *name);
+/* 1: the previous worker released its lock; 0: still exiting; <0: error. */
+int managed_worker_idle(const char *kind, const char *name);
 
 /* Creates a detached audio worker. source/destination are serial:N selectors. */
 pid_t managed_spawn(const char *kind, const char *name, const char *source, const char *destination);

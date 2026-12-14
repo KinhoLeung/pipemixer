@@ -29,6 +29,8 @@ struct routing_axis {
 
 const char *routing_kind_name(enum routing_kind kind);
 const char *routing_grouping_name(enum routing_grouping grouping);
+const char *routing_node_label(uint32_t id);
+void routing_port_label(uint32_t id, int columns, char *label, size_t size);
 void routing_view_build(struct routing_axis *axis, enum pw_direction direction, const struct routing_filter *filter);
 bool routing_view_fold(struct routing_axis *axis, struct routing_filter *filter);
 /* Selected port/group members under the current filter; node expands a port's node. */

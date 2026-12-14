@@ -295,6 +295,7 @@ static bool node_hidden(const struct graph_node *node) {
     if (!node) return true;
     const char *name = dict_get(&node->props, PW_KEY_NODE_NAME);
     return streq(dict_get(&node->props, "pipemixer.internal"), "true")
+        || (name && strncmp(name, PIPEMIXER_INTERNAL_NODE_PREFIX, strlen(PIPEMIXER_INTERNAL_NODE_PREFIX)) == 0)
         || streq(dict_get(&node->props, PEAK_METER_NODE_PROPERTY), "true")
         || (name && strncmp(name, PEAK_METER_NODE_PREFIX, strlen(PEAK_METER_NODE_PREFIX)) == 0);
 }

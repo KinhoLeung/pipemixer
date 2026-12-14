@@ -150,6 +150,15 @@ int managed_remove(const char *kind, const char *name) {
     return in ? graph_destroy_node(in->id) : out ? graph_destroy_node(out->id) : 0;
 }
 
+int managed_worker_idle(const char *kind, const char *name) {
+    if (!managed_valid_name(kind) || !managed_valid_name(name)) return -EINVAL;
+    char *path; xasprintf(&path, "%s/pipemixer-%s-%s.lock", getenv("XDG_RUNTIME_DIR") ?: "/tmp", kind, name);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC); free(path);
+    if (fd < 0) return errno == ENOENT ? 1 : -errno;
+    int result = flock(fd, LOCK_EX | LOCK_NB) == 0 ? 1 : errno == EWOULDBLOCK || errno == EAGAIN ? 0 : -errno;
+    close(fd); return result;
+}
+
 static pid_t spawn_worker(const char *kind, const char *name, const char *source, const char *destination, bool private) {
     if (!managed_valid_name(name)) return -EINVAL;
     if (managed_find(kind, name, NULL)) return -EEXIST;
@@ -276,8 +285,9 @@ int managed_worker_load(const char *kind, const char *name, const char *source, 
     if (worker_lock < 0) return -errno;
     if (flock(worker_lock, LOCK_EX | LOCK_NB) < 0) return -EEXIST;
     char *input_name, *output_name, *common, *args;
-    xasprintf(&input_name, "pipemixer.%s.%s.input", kind, name);
-    xasprintf(&output_name, "pipemixer.%s.%s.output", kind, name);
+    const char *prefix = private ? PIPEMIXER_INTERNAL_NODE_PREFIX : "pipemixer.";
+    xasprintf(&input_name, "%s%s.%s.input", prefix, kind, name);
+    xasprintf(&output_name, "%s%s.%s.output", prefix, kind, name);
     xasprintf(&common, "pipemixer.managed=1 pipemixer.kind=%s pipemixer.group=%s "
               "node.virtual=true priority.session=0 node.dont-fallback=true node.dont-reconnect=true "
               "audio.channels=2 audio.position=[FL FR]", kind, name);

@@ -621,7 +621,8 @@ static const struct pw_proxy_events proxy_events = {
 };
 
 struct node *node_create(struct pw_node *pw_node, uint32_t id,
-                         enum media_class media_class, const char *serial) {
+                         enum media_class media_class, const char *serial,
+                         const struct spa_dict *props) {
     struct node *node = xmalloc(sizeof(*node));
 
     *node = (struct node){
@@ -633,6 +634,10 @@ struct node *node_create(struct pw_node *pw_node, uint32_t id,
     };
 
     node->emitter = event_emitter_create(node_event_dispatcher);
+
+    /* Preserve registry identity before the first full info/Props response. */
+    const struct spa_dict_item *property;
+    spa_dict_for_each(property, props) dict_insert(&node->props, property->key, property->value);
 
     pw_node_add_listener(node->pw_node, &node->listener, &node_events, node);
     pw_proxy_add_listener(node->pw_proxy, &node->proxy_listener, &proxy_events, node);

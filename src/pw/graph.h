@@ -3,6 +3,9 @@
 #include <pipewire/pipewire.h>
 #include "collections/dict.h"
 
+/* Registry globals always carry node.name, even when custom props arrive later. */
+#define PIPEMIXER_INTERNAL_NODE_PREFIX "pipemixer.internal."
+
 /* Borrowed objects, valid until the next PipeWire event is dispatched. */
 struct graph_control {
     char *name;

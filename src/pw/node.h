@@ -20,7 +20,8 @@ struct node;
 struct device;
 
 struct node *node_create(struct pw_node *pw_node, uint32_t id,
-                         enum media_class media_class, const char *serial);
+                         enum media_class media_class, const char *serial,
+                         const struct spa_dict *props);
 
 struct node *node_ref(struct node *node);
 void node_unref(struct node **pnode);
