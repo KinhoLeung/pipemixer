@@ -26,4 +26,5 @@ void diagnostics_sample(struct diagnostics *d);
 void diagnostics_reset(struct diagnostics *d);
 void diagnostics_print(struct diagnostics *d, bool json);
 int diagnostics_cli(const char *target, unsigned duration_ms, bool json, unsigned timeout_ms);
+int analysis_cli(const char *target, unsigned duration_ms, bool json, unsigned timeout_ms, bool spectrum);
 uint64_t diagnostics_now_ns(void);

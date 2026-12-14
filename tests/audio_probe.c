@@ -22,7 +22,8 @@ struct probe {
     bool failed;
     float *samples;
     size_t count, capacity;
-    double phase, frequency;
+    double phase, frequency, amplitude;
+    uint64_t generated;
 };
 
 static void stop(void *data, uint64_t count) { pw_main_loop_quit(((struct probe *)data)->loop); }
@@ -46,7 +47,9 @@ static void process(void *data) {
         if (buffer->requested) frames = SPA_MIN(frames, buffer->requested);
         float *pcm = audio->data;
         for (unsigned i = 0; i < frames; i++) {
-            float sample = .125f * sin(probe->phase);
+            double fade = probe->generated < 480 ? probe->generated / 480.0 : 1;
+            float sample = probe->amplitude * fade * sin(probe->phase);
+            probe->generated++;
             probe->phase += 2 * M_PI * probe->frequency / 48000;
             if (probe->phase >= 2 * M_PI) probe->phase -= 2 * M_PI;
             pcm[2 * i] = pcm[2 * i + 1] = sample;
@@ -107,7 +110,9 @@ int main(int argc, char **argv) {
     bool capture_sink = argc > 1 && !strcmp(argv[1], "capture-sink");
     bool reconnect = argc > 1 && !strcmp(argv[1], "play-reconnect");
     if (argc < 4 || (strcmp(argv[1], "play") && strcmp(argv[1], "capture") && !capture_sink && !reconnect)) return 2;
-    struct probe probe = { .capture = strcmp(argv[1], "play") != 0 && !reconnect, .frequency = argc > 4 ? atof(argv[4]) : 440 };
+    struct probe probe = { .capture = strcmp(argv[1], "play") != 0 && !reconnect,
+        .frequency = argc > 4 ? atof(argv[4]) : 440, .amplitude = argc > 5 ? atof(argv[5]) : .125,
+        .phase = argc > 6 ? atof(argv[6]) * M_PI / 180 : 0 };
     pw_init(NULL, NULL);
     probe.loop = pw_main_loop_new(NULL);
     struct pw_loop *loop = pw_main_loop_get_loop(probe.loop);

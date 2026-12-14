@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <spa/param/audio/raw.h>
+#include "analysis.h"
 
 /* Mark our capture streams so the registry does not show them as recording apps. */
 #define PEAK_METER_NODE_PROPERTY "pipemixer.peak-meter"
@@ -19,6 +20,10 @@ struct meter_snapshot {
 };
 
 struct peak_meter *peak_meter_create(const char *target, bool capture_sink, bool passive);
+struct peak_meter *peak_meter_create_analysis(const char *target, bool capture_sink);
+void peak_meter_analysis_snapshot(struct peak_meter *meter, struct analysis_snapshot *s, bool final);
+void peak_meter_analysis_pause(struct peak_meter *meter, bool paused);
+int peak_meter_analysis_spectrum(struct peak_meter *meter, bool enabled);
 void peak_meter_destroy(struct peak_meter *meter);
 
 /* Advance the meter by one 50 ms display interval. Returns true if it changed. */

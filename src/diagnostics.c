@@ -135,23 +135,39 @@ void diagnostics_print(struct diagnostics *d,bool json){diagnostics_sample(d);if
     else printf("CPU %.1f%% | audio processes %.1f%% of one core | self %.1f%% RSS %"PRIu64" KiB | available %"PRIu64" KiB | profiler %s | %u nodes %u links %u errors\n",d->cpu_percent,d->audio_cpu_percent,d->self_cpu_percent,d->rss_kb,d->available_kb,d->profiler_available?"available":"unavailable",d->node_count,d->link_count,d->error_count);
     struct print_data p={d,json,0};graph_foreach_node(print_node,&p);if(json)fputs("],\"events\":[",stdout);for(unsigned i=0;i<d->n_events;i++){if(json){if(i)putchar(',');printf("{\"monotonic_seconds\":%.3f,\"message\":",d->events[i].time);quoted(d->events[i].message);putchar('}');}else printf("event %.3f %s\n",d->events[i].time,d->events[i].message);}if(json)fputs("]}\n",stdout);
 }
-struct cli_meter { struct diagnostics *d;struct peak_meter *meter;const char *target;uint64_t start,end,deadline;unsigned duration;bool json;int result;};
+static void json_number(double value){if(isfinite(value))printf("%.6f",value);else fputs("null",stdout);}
+static void print_analysis(struct peak_meter *meter,bool json){
+    struct analysis_snapshot s;peak_meter_analysis_snapshot(meter,&s,true);
+    if(json){printf(",\"analysis\":{\"rate\":%u,\"channels\":%u,\"supported\":%s,\"paused\":%s,\"capped\":%s,\"frames\":%"PRIu64",\"integrated_seconds\":%.6f,\"momentary_lufs\":",s.rate,s.channels,s.supported?"true":"false",s.paused?"true":"false",s.capped?"true":"false",s.frames,s.integrated_frames/(double)ANALYSIS_RATE);json_number(s.momentary);
+        fputs(",\"short_term_lufs\":",stdout);json_number(s.short_term);fputs(",\"integrated_lufs\":",stdout);json_number(s.integrated);
+        fputs(",\"maximum_momentary_lufs\":",stdout);json_number(s.maximum_momentary);fputs(",\"maximum_short_term_lufs\":",stdout);json_number(s.maximum_short_term);
+        fputs(",\"true_peak_dbtp\":[",stdout);for(unsigned c=0;c<s.channels;c++){if(c)putchar(',');json_number(s.maximum_true_peak[c]>0?20*log10(s.maximum_true_peak[c]):-INFINITY);}putchar(']');
+        if(s.spectrum_enabled){printf(",\"spectrum\":{\"fft_size\":2048,\"ready\":%s,\"bands\":[",s.spectrum_ready?"true":"false");for(unsigned i=0;i<ANALYSIS_BANDS;i++){printf("%s{\"hz\":%u,\"dbfs_rms\":",i?",":"",analysis_band_hz[i]);json_number(s.spectrum_ready?s.spectrum_dbfs[i]:-INFINITY);putchar('}');}fputs("]}",stdout);}putchar('}');
+    }else{printf("LUFS M %.1f | S %.1f | I %.1f | integrated %.3f s%s\n",s.momentary,s.short_term,s.integrated,s.integrated_frames/(double)ANALYSIS_RATE,s.supported?"":" | unsupported channel map");
+        for(unsigned c=0;c<s.channels;c++)printf("channel %u maximum true peak %.2f dBTP\n",c+1,s.maximum_true_peak[c]>0?20*log10(s.maximum_true_peak[c]):-INFINITY);
+        if(s.spectrum_enabled)for(unsigned i=0;i<ANALYSIS_BANDS;i++)printf("%u Hz %.1f dBFS RMS\n",analysis_band_hz[i],s.spectrum_ready?s.spectrum_dbfs[i]:-INFINITY);}
+}
+struct cli_meter { struct diagnostics *d;struct peak_meter *meter;const char *target;uint64_t start,end,deadline;unsigned duration;bool json,analysis,spectrum;int result;};
 static void print_meter(struct cli_meter *c){struct meter_snapshot s;peak_meter_snapshot(c->meter,&s,true);if(c->json){fputs("{\"target\":",stdout);quoted(c->target);printf(",\"rate\":%u,\"frames\":%"PRIu64",\"active\":%s,\"channels\":[",s.rate,s.frames,s.active?"true":"false");}
     for(unsigned i=0;i<s.channels;i++){struct meter_channel *m=&s.channel[i];const char *name=spa_type_audio_channel_to_short_name(s.positions[i]);if(c->json){if(i)putchar(',');fputs("{\"name\":",stdout);quoted(name);printf(",\"peak\":%.9g,\"rms\":%.9g,\"hold\":%.9g,\"clipped_samples\":%"PRIu64",\"invalid_samples\":%"PRIu64"}",m->peak,m->rms,m->hold,m->clipped,m->invalid);}else printf("%s peak %.6f (%.2f dBFS) RMS %.6f (%.2f dBFS) hold %.6f clips %"PRIu64" invalid %"PRIu64"\n",name?:"?",m->peak,m->peak>0?20*log10(m->peak):-120,m->rms,m->rms>0?20*log10(m->rms):-120,m->hold,m->clipped,m->invalid);}
-    if(c->json)fputs("]}\n",stdout);
+    if(c->json)putchar(']');
+    if(c->analysis)print_analysis(c->meter,c->json);
+    if(c->json)fputs("}\n",stdout);
 }
 static void cli_tick(void *data,uint64_t count){struct cli_meter *c=data;uint64_t now=diagnostics_now_ns();
-    if(c->target&&!c->meter){uint32_t id;if(graph_resolve_node(c->target,&id)==0){const struct graph_node *n=graph_node_find(id);const char *cls=dict_get(&n->props,PW_KEY_MEDIA_CLASS);c->meter=peak_meter_create(dict_get(&n->props,PW_KEY_OBJECT_SERIAL),!strcmp(cls?:"","Audio/Sink")||!strcmp(cls?:"","Stream/Input/Audio"),false);if(!c->meter){c->result=1;pw_main_loop_quit(main_loop);return;}}}
-    if(c->meter){peak_meter_step(c->meter);struct meter_snapshot s;peak_meter_snapshot(c->meter,&s,true);if(s.failed){c->result=1;pw_main_loop_quit(main_loop);return;}if(s.frames&&!c->end)c->end=now+(uint64_t)c->duration*1000000;}
+    if(c->target&&!c->meter){uint32_t id;if(graph_resolve_node(c->target,&id)==0){const struct graph_node *n=graph_node_find(id);const char *cls=dict_get(&n->props,PW_KEY_MEDIA_CLASS);bool sink=!strcmp(cls?:"","Audio/Sink")||!strcmp(cls?:"","Stream/Input/Audio");c->meter=c->analysis?peak_meter_create_analysis(dict_get(&n->props,PW_KEY_OBJECT_SERIAL),sink):peak_meter_create(dict_get(&n->props,PW_KEY_OBJECT_SERIAL),sink,false);if(!c->meter){c->result=1;pw_main_loop_quit(main_loop);return;}}}
+    if(c->meter){if(c->spectrum)peak_meter_analysis_spectrum(c->meter,true);peak_meter_step(c->meter);struct meter_snapshot s;peak_meter_snapshot(c->meter,&s,true);if(s.failed){c->result=1;pw_main_loop_quit(main_loop);return;}if(s.frames&&!c->end)c->end=now+(uint64_t)c->duration*1000000;}
     if(!c->target&&!c->end)c->end=now+(uint64_t)c->duration*1000000;
     if(c->end&&now>=c->end){if(c->target)print_meter(c);else diagnostics_print(c->d,c->json);c->result=0;pw_main_loop_quit(main_loop);}
     else if(now>=c->deadline||c->d->failed){fprintf(stderr,"pipemixer: monitoring timed out or source unavailable\n");c->result=c->meter?1:3;pw_main_loop_quit(main_loop);}
 }
 static void cli_signal(void *data,int sig){struct cli_meter *c=data;c->result=1;pw_main_loop_quit(main_loop);}
-int diagnostics_cli(const char *target,unsigned duration,bool json,unsigned timeout){struct cli_meter c={.target=target,.duration=duration,.json=json,.result=1,.deadline=diagnostics_now_ns()+(uint64_t)timeout*1000000};c.d=diagnostics_create();if(!c.d)return 1;
+static int run(const char *target,unsigned duration,bool json,unsigned timeout,bool analysis,bool spectrum){struct cli_meter c={.target=target,.duration=duration,.json=json,.analysis=analysis,.spectrum=spectrum,.result=1,.deadline=diagnostics_now_ns()+(uint64_t)timeout*1000000};c.d=diagnostics_create();if(!c.d)return 1;
     struct spa_source *timer=pw_loop_add_timer(event_loop,cli_tick,&c),*s1=pw_loop_add_signal(event_loop,SIGINT,cli_signal,&c),*s2=pw_loop_add_signal(event_loop,SIGTERM,cli_signal,&c);struct timespec interval={.tv_nsec=50000000};if(timer)pw_loop_update_timer(event_loop,timer,&interval,&interval,false);if(timer)pw_main_loop_run(main_loop);
     if(s1)pw_loop_destroy_source(event_loop,s1);
     if(s2)pw_loop_destroy_source(event_loop,s2);
     if(timer)pw_loop_destroy_source(event_loop,timer);
     peak_meter_destroy(c.meter);diagnostics_destroy(c.d);return c.result;
 }
+int diagnostics_cli(const char *target,unsigned duration,bool json,unsigned timeout){return run(target,duration,json,timeout,false,false);}
+int analysis_cli(const char *target,unsigned duration,bool json,unsigned timeout,bool spectrum){return run(target,duration,json,timeout,true,spectrum);}

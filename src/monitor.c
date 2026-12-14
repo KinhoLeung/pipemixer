@@ -15,6 +15,7 @@
 #include "scene.h"
 #include "pw/managed.h"
 #include "utils.h"
+#include "config-store.h"
 #include "xmalloc.h"
 
 #define FILE_LIMIT 65536
@@ -197,6 +198,7 @@ static void add_string(char ***list, unsigned *count, const char *value) {
 }
 int monitor_edit(const char *name, enum monitor_action action, const char *value,
                  const char *const *sources, unsigned count, char *error, size_t size) {
+    CONFIG_WRITE_GUARD();
     if (!monitor_valid_name(name) || count > MONITOR_SOURCE_LIMIT) return failure(error, size, -EINVAL, "Invalid monitor name or source count");
     int lock = write_lock(); if (lock < 0) return failure(error, size, lock, "Cannot lock monitors");
     struct monitor *monitors; unsigned n; int result = monitors_load(&monitors, &n, error, size);

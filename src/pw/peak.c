@@ -1,4 +1,5 @@
 #include <math.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -16,6 +17,8 @@ struct peak_meter {
     unsigned n_channels;
     bool positioned;
     bool dirty, failed;
+    bool analysis_requested, spectrum_requested;
+    struct audio_analyzer *analyzer;
     uint32_t positions[SPA_AUDIO_MAX_CHANNELS];
     float pending[SPA_AUDIO_MAX_CHANNELS];
     float displayed[SPA_AUDIO_MAX_CHANNELS];
@@ -36,6 +39,7 @@ static void on_format_changed(void *data, uint32_t id, const struct spa_pod *par
     }
 
     meter->n_channels = 0;
+    audio_analyzer_destroy(meter->analyzer);meter->analyzer=NULL;
     meter->dirty = true;
     memset(meter->pending, 0, sizeof(meter->pending));
     memset(meter->displayed, 0, sizeof(meter->displayed));
@@ -59,6 +63,9 @@ static void on_format_changed(void *data, uint32_t id, const struct spa_pod *par
     meter->positioned = !(format.flags & SPA_AUDIO_FLAG_UNPOSITIONED);
     memcpy(meter->positions, format.position,
            meter->n_channels * sizeof(meter->positions[0]));
+    if(meter->analysis_requested&&format.rate==ANALYSIS_RATE)
+        meter->analyzer=audio_analyzer_create(format.channels,meter->positioned?format.position:NULL);
+    if(meter->analyzer&&meter->spectrum_requested)audio_analyzer_spectrum(meter->analyzer,true);
 }
 
 static void on_process(void *data) {
@@ -77,6 +84,7 @@ static void on_process(void *data) {
                 const size_t bytes = chunk->size < available ? chunk->size : available;
                 const size_t samples = bytes / sizeof(float);
                 const float *pcm = (const float *)((const uint8_t *)audio->data + chunk->offset);
+                audio_analyzer_process(meter->analyzer,pcm,samples/meter->n_channels);
 
                 /* F32 is interleaved; ignore an incomplete frame at the end. */
                 for (size_t i = 0; i + meter->n_channels <= samples; i += meter->n_channels) {
@@ -117,12 +125,13 @@ static const struct pw_stream_events stream_events = {
     .state_changed = on_state_changed,
 };
 
-struct peak_meter *peak_meter_create(const char *target, bool capture_sink, bool passive) {
+static struct peak_meter *create(const char *target, bool capture_sink, bool passive, bool analysis) {
     if (!target) {
         return NULL;
     }
 
     struct peak_meter *meter = xcalloc(1, sizeof(*meter));
+    meter->analysis_requested=analysis;
     char *name;
     xasprintf(&name, PEAK_METER_NODE_PREFIX "%s", target);
     struct pw_properties *props = pw_properties_new(
@@ -161,7 +170,7 @@ struct peak_meter *peak_meter_create(const char *target, bool capture_sink, bool
     struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(pod_buffer, sizeof(pod_buffer));
     const struct spa_pod *format = spa_format_audio_raw_build(
         &builder, SPA_PARAM_EnumFormat,
-        &SPA_AUDIO_INFO_RAW_INIT(.format = SPA_AUDIO_FORMAT_F32));
+        &SPA_AUDIO_INFO_RAW_INIT(.format = SPA_AUDIO_FORMAT_F32,.rate=analysis?ANALYSIS_RATE:0));
 
     if (pw_stream_connect(meter->stream, PW_DIRECTION_INPUT, PW_ID_ANY,
                           PW_STREAM_FLAG_AUTOCONNECT |
@@ -175,6 +184,15 @@ struct peak_meter *peak_meter_create(const char *target, bool capture_sink, bool
 
     return meter;
 }
+struct peak_meter *peak_meter_create(const char *target, bool capture_sink, bool passive) {return create(target,capture_sink,passive,false);}
+struct peak_meter *peak_meter_create_analysis(const char *target, bool capture_sink) {return create(target,capture_sink,false,true);}
+void peak_meter_analysis_snapshot(struct peak_meter *meter, struct analysis_snapshot *s, bool final) {audio_analyzer_snapshot(meter?meter->analyzer:NULL,s,final);}
+void peak_meter_analysis_pause(struct peak_meter *meter, bool paused) {if(meter)audio_analyzer_pause(meter->analyzer,paused);}
+int peak_meter_analysis_spectrum(struct peak_meter *meter, bool enabled) {
+    if(!meter)return -EAGAIN;
+    if(!meter->analyzer){meter->spectrum_requested=enabled;return 0;}
+    int result=audio_analyzer_spectrum(meter->analyzer,enabled);if(!result)meter->spectrum_requested=enabled;return result;
+}
 
 void peak_meter_destroy(struct peak_meter *meter) {
     if (!meter) {
@@ -183,11 +201,13 @@ void peak_meter_destroy(struct peak_meter *meter) {
     if (meter->stream) {
         pw_stream_destroy(meter->stream);
     }
+    audio_analyzer_destroy(meter->analyzer);
     free(meter);
 }
 
 bool peak_meter_step(struct peak_meter *meter) {
     bool changed = meter->dirty;
+    audio_analyzer_step(meter->analyzer);
     meter->dirty = false;
     meter->stale = meter->window_frames ? 0 : meter->stale + 1;
 
@@ -224,6 +244,7 @@ void peak_meter_snapshot(const struct peak_meter *meter, struct meter_snapshot *
 void peak_meter_reset(struct peak_meter *meter) {
     if (!meter) return;
     meter->frames = meter->window_frames = 0;
+    audio_analyzer_reset(meter->analyzer);
     memset(meter->sum, 0, sizeof(meter->sum)); memset(meter->total_sum, 0, sizeof(meter->total_sum));
     memset(meter->maximum, 0, sizeof(meter->maximum)); memset(meter->hold, 0, sizeof(meter->hold));
     memset(meter->clipped, 0, sizeof(meter->clipped)); memset(meter->invalid, 0, sizeof(meter->invalid));
